@@ -56,6 +56,14 @@ typedef struct
 	u8 bs_fsType[8];
 } __attribute__((packed)) fat32_bpb_t;
 
+#define ATTR_READ_ONLY	0x01
+#define ATTR_HIDDEN		0x02
+#define ATTR_SYSTEM		0x04
+#define ATTR_VOLUME_ID	0x08
+#define ATTR_DIRECTORY	0x10
+#define ATTR_ARCHIVE	0x20
+#define ATTR_LONG_NAME	(ATTR_READ_ONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_VOLUME_ID)
+
 typedef struct{
 	u8 DIR_name[11];
 	u8 DIR_attr;
@@ -90,6 +98,7 @@ typedef struct{
 void fat12_test(fat_disk *disk);
 u16 get_fat12_entry(void *fat, u16 entry);
 void follow_file(fat_disk *disk, u16 current_entry);
+bool fat12_open_file(fat_disk *disk, const char *search);
 
 bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects);
 bool fat_read_sectors(fat_disk *disk, void *buffer, u32 sector, u32 count);
