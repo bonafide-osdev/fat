@@ -57,10 +57,42 @@ typedef struct
 } __attribute__((packed)) fat32_bpb_t;
 
 typedef struct{
+	u8 DIR_name[11];
+	u8 DIR_attr;
+	u8 NTreserved;
+	u8 DIR_CrtTimeTenth;
+	u16 DIR_CrtTime;
+	u16 DIR_CrtDate;
+	u16 DIR_LstAccDate;
+	u16 DIR_FstClusHI;		//on fat 12/16, always 0
+	u16 DIR_WrtTime;
+	u16 DIR_WrtDate;
+	u16 DIR_FstClusLO;
+	u32 DIR_FileSize;
+} __attribute__((packed)) fat_dir;
+
+typedef struct{
+	thread_num handler;
+	u32 did;
+	
 	fat16_bpb_t *bpb;
+	void *fat; // the File Allocation Table
+	void *rootdir;
 	int type; // 12, 16 or 32
 	
+	u32 fatsize;		// in sectors, for each FAT
+	u32 total_sectors;
+	u32 first_data_sect;
+	u32 rootdir_sect;
+	u32 root_dir_sectors;
 }fat_disk;
+
+void fat12_test(fat_disk *disk);
+u16 get_fat12_entry(void *fat, u16 entry);
+void follow_file(fat_disk *disk, u16 current_entry);
+
+bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects);
+bool fat_read_sectors(fat_disk *disk, void *buffer, u32 sector, u32 count);
 
 int fat16_format(u32 length);		// length in 512 byte sectors
 int fat32_format(u32 length);		// length in 512 byte sectors

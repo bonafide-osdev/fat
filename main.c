@@ -1,3 +1,14 @@
+/*******************************************************************
+ ** An 'in the works' FAT driver for bfos                         **
+ **                                                               **
+ ** Loads up the FAT tables, root directory, and has functions for**
+ ** reading files when ready.                                     **
+ **                                                               **
+ ** TODO: fat 16/32 are currently unsupported.                  **
+ **                                                               **
+ ** By John Hawthorn                                              **
+ *******************************************************************/
+
 #include "stdio.h"
 #include "types.h"
 #include "os.h"
@@ -6,10 +17,12 @@
 #include "fat.h"
 #include "block.h"
 #include "diag.h"
+#include "malloc.h"
+#include "string.h"
 
 thread_num vfs;
 
-static bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects){
+bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects){
 	u32 code;
 
 	struct block_request diskrequest;
@@ -97,44 +110,71 @@ static bool is_fat(fat16_bpb_t *bpb){
 	return true;
 }
 
-static int get_fat_type(fat16_bpb_t *bpb){
-	u32 root_dir_sectors = ((bpb->bpb_roots * 32) + (bpb->bpb_bytesPerSector - 1)) / bpb->bpb_bytesPerSector;
-	printf("root dir sectors == %u\n", (unsigned)root_dir_sectors);
+static int get_fat_type(fat_disk *disk){
+	fat16_bpb_t *bpb = disk->bpb;
 	
-	u32 fatsize;
-	if(bpb->bpb_FATSz16 != 0){
-		fatsize = bpb->bpb_FATSz16;
-	}else{
-		fatsize = ((fat32_bpb_t *)bpb)->bpb_FATSz32;
-	}
-	
-	u32 total_sectors;
-	if(bpb->bpb_totalSectors16 != 0){
-		total_sectors = bpb->bpb_totalSectors16;
-	}else{
-		total_sectors = bpb->bpb_totalSectors32;
-	}
-	
-	u32 first_data_sect = bpb->bpb_reservedSectors + (bpb->bpb_numfats * fatsize) + root_dir_sectors;
-	
-	printf("fat size: %u\n", (unsigned)fatsize);
-	printf("total sectors: %u\n", (unsigned)total_sectors);
-	printf("first data sector: %u\n", (unsigned)first_data_sect);
-	
-	
-	u32 data_sec = total_sectors > first_data_sect ? total_sectors - first_data_sect : 0;
-	u32 cluster_count = data_sec / bpb->bpb_sectorsPerCluster;
+	disk->root_dir_sectors = ((bpb->bpb_roots * 32) + (bpb->bpb_bytesPerSector - 1)) / bpb->bpb_bytesPerSector;
+	printf("root dir sectors == %u\n", (unsigned)disk->root_dir_sectors);
 
+	if(bpb->bpb_FATSz16 != 0){
+		disk->fatsize = bpb->bpb_FATSz16;
+	}else{
+		disk->fatsize = ((fat32_bpb_t *)bpb)->bpb_FATSz32;
+	}
+	
+	if(bpb->bpb_totalSectors16 != 0){
+		disk->total_sectors = bpb->bpb_totalSectors16;
+	}else{
+		disk->total_sectors = bpb->bpb_totalSectors32;
+	}
+	
+	// the root directory follows the FATs, and the data follows it
+	disk->rootdir_sect = bpb->bpb_reservedSectors + (bpb->bpb_numfats * disk->fatsize);
+	disk->first_data_sect = disk->rootdir_sect + disk->root_dir_sectors;
+	
+	printf("fat size: %u\n", (unsigned)disk->fatsize);
+	printf("total sectors: %u\n", (unsigned)disk->total_sectors);
+	printf("first data sector: %u\n", (unsigned)disk->first_data_sect);
+	
+	
+	u32 data_sec = disk->total_sectors > disk->first_data_sect ? disk->total_sectors - disk->first_data_sect : 0;
+	u32 cluster_count = data_sec / bpb->bpb_sectorsPerCluster;
+	
 	if(cluster_count < 4085){
-		printf("fat 12 detected\n");
 		return 12;
 	}else if(cluster_count < 65525){
-		printf("fat 16 detected\n");
 		return 16;
 	}else{
-		printf("fat 32 detected\n");
 		return 32;
 	}
+}
+
+// Read count of the volume's sectors from sector into buffer (the block
+// drivers read 512 byte sectors)
+bool fat_read_sectors(fat_disk *disk, void *buffer, u32 sector, u32 count){
+	u32 per_sector = disk->bpb->bpb_bytesPerSector / 512;
+	
+	for(u32 i = 0; i < count * per_sector; i++){
+		if(!disk_read((char *)buffer + i * 512, disk->handler, disk->did, sector * per_sector + i, 1)){
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool read_fat(fat_disk *disk){
+	u32 bytes = disk->fatsize * disk->bpb->bpb_bytesPerSector;
+	
+	printf("total FAT size: %u bytes\n", (unsigned)bytes);
+
+	printf("reading FAT\n");
+	
+	disk->fat = malloc(bytes);
+	if(disk->fat == NULL){
+		return false;
+	}
+	
+	return fat_read_sectors(disk, disk->fat, disk->bpb->bpb_reservedSectors, disk->fatsize);
 }
 
 void entry(void){
@@ -161,8 +201,31 @@ void entry(void){
 				dprintf("fat: couldn't read the boot sector\n");
 				send_ipc(sender, false, NULL, 0, NULL, 0);
 			}else if(is_fat((fat16_bpb_t *)buffer)){
-				get_fat_type((fat16_bpb_t *)buffer);
-
+				// kept, for reading the volume later
+				fat_disk *disk = malloc(sizeof(fat_disk));
+				fat16_bpb_t *bpb = malloc(sizeof(buffer));
+				
+				if(disk == NULL || bpb == NULL){
+					free(disk);
+					free(bpb);
+					send_ipc(sender, false, NULL, 0, NULL, 0);
+					continue;
+				}
+				memcpy(bpb, buffer, sizeof(buffer));
+				
+				disk->handler = request.device_handler;
+				disk->did = request.did;
+				disk->bpb = bpb;
+				disk->fat = NULL;
+				disk->rootdir = NULL;
+				
+				disk->type = get_fat_type(disk);
+				printf("fat %d detected\n", disk->type);
+				
+				if(disk->type == 12 && read_fat(disk)){
+					fat12_test(disk);
+				}
+				
 				send_ipc(sender, true, NULL, 0, NULL, 0);
 			}else{
 				printf("not fat volume!\n");
