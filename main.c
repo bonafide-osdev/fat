@@ -4,12 +4,16 @@
 #include "threads.h"
 #include "fat.h"
 
+thread_num vfs;
+
 void entry(void)
 {
 	set_ipc_name("fatfs");
 
+	vfs = get_vfs();
+	
 	char name[] = "fatfs";
-	send_ipc(get_vfs(), CODE_vfs_add_fs, name, sizeof(name), NULL, 0);
+	send_ipc(vfs, CODE_vfs_add_fs, name, sizeof(name), NULL, 0);
 
 	while (1)
 	{
