@@ -52,26 +52,6 @@ u16 get_fat12_entry(void *fat, u16 entry){
 	return entval;
 }
 
-void follow_file(fat_disk *disk, u16 current_entry){
-	while(1){
-		current_entry = get_fat12_entry(disk->fat, current_entry);
-		printf("ent: %u\n", (unsigned)current_entry);
-		if(current_entry >= 0xff8){
-			printf("end\n");
-			return;
-		}else if(current_entry == 0){
-			printf("corrupt! unexpected free cluster\n");
-			return;
-		}else if(current_entry == 0xff7){
-			printf("corrupt! bad cluster in link\n");
-			return;
-		}else if(current_entry >= 0xff0){
-			printf("corrupt! reserved cluster in link\n");
-			return;
-		}
-	}
-}
-
 // (fat12_test looks a file up now, rather than listing them)
 __attribute__((unused)) static void print_FileName(fat_dir *dir, u32 entries){
 	for(u32 i = 0; i < entries; i++){
@@ -87,69 +67,60 @@ __attribute__((unused)) static void print_FileName(fat_dir *dir, u32 entries){
 	}
 }
 
-bool fat12_open_file(fat_disk *disk, const char *search){
-	fat_dir *current = disk->rootdir;	//holds the directory we are in
-	u32 entries = disk->bpb->bpb_roots;	//and how many entries it has
-	fat_dir *found = NULL;			//the last name found
+// Reads a file in the root directory (name as stored: 8.3, space padded),
+// into memory it allocates; NULL if it isn't there or can't be read
+void *fat12_open_test(fat_disk *disk, const char *search){
+	fat_dir *dir = disk->rootdir;
+	fat_dir *found = NULL;
 	
-	while(1){
-		if(search[0] == 0){
+	for(u32 i = 0; i < disk->bpb->bpb_roots; i++){
+		if(dir[i].DIR_name[0] == 0){
+			break;	// no entries after this one
+		}
+		if(memcmp(dir[i].DIR_name , search, 11) == 0){
 			printf("found!\n");
-			return 1;
-		}
-		if(search[0] == '/'){
-			if(found == NULL || (found->DIR_attr & ATTR_DIRECTORY)){
-				search++;
-			}else{
-				printf("Not a Directory\n");
-				return 0;
-			}
-			if(found != NULL){
-				// (a directory's entries are in its clusters: not read yet)
-				printf("Subdirectories aren't supported yet\n");
-				return 0;
-			}
-			continue;
-		}
-		
-		char srch[12];
-		
-		memset(srch, ' ', 11);  //' ' == 0x20
-		
-		srch[11] = 0;//don't need this, but printf likes it
-		
-		// 8.3: up to 8 name characters, then up to 3 after the '.'
-		for(int i = 0; search[0] != '/' && search[0] != 0; search++){
-			if(search[0] == '.'){
-				i = 8;
-				continue;
-			}
-			if(i < 11){
-				srch[i++] = search[0];
-			}
-		}
-		
-		printf("'%s'\n", srch);
-		
-		found = NULL;
-		for(u32 i = 0; i < entries; i++){
-			//printf("%s\n", (current+i)->DIR_name);
-			
-			if((current+i)->DIR_name[0] == 0xe5){
-				continue;
-			}else if((current+i)->DIR_name[0] == 0){
-				break;	// no entries after this one
-			}
-			if(memcmp((current+i)->DIR_name , srch, 11) == 0){
-				found = current + i;
-				break;
-			}
-		}
-		if(found == NULL){
-			printf("File Not Found\n");
-			return 0;
+			found = &dir[i];
+			break;
 		}
 	}
+	if(found == NULL){
+		printf("File Not Found\n");
+		return NULL;
+	}
+	
+	u32 cluster_size = disk->bpb->bpb_sectorsPerCluster * disk->bpb->bpb_bytesPerSector;
+	u32 clusters = (found->DIR_FileSize + cluster_size - 1) / cluster_size;
+	char *temp = malloc(clusters * cluster_size + 1);
+	if(temp == NULL){
+		return NULL;
+	}
+	u16 entry = found->DIR_FstClusLO;
+	
+	// (the file's size says how many clusters it has, whatever the chain says)
+	for(u32 j = 0; j < clusters; j++){
+		if(entry < 2 || entry >= 0xff0){
+			printf("corrupt! cluster 0x%x in the chain\n", (unsigned)entry);
+			free(temp);
+			return NULL;
+		}
+		printf(".");
+		// (the data area starts with cluster 2)
+		if(!fat_read_sectors(disk, temp + j * cluster_size,
+				disk->first_data_sect + (entry - 2) * disk->bpb->bpb_sectorsPerCluster,
+				disk->bpb->bpb_sectorsPerCluster)){
+			printf("couldn't read the file\n");
+			free(temp);
+			return NULL;
+		}
+		
+		entry = get_fat12_entry(disk->fat, entry);
+	}
+	printf("\n");
+	temp[found->DIR_FileSize] = 0;	// (so it can be printed, if it's text)
+	
+	//dump_lpt(temp, found->DIR_FileSize);
+	
+	return temp;
 }
 
 //a test, temporary
@@ -165,7 +136,7 @@ void fat12_test(fat_disk *disk){
 		return;
 	}
 	
-	//dump_lpt(disk->fat, 1024);
+	free(fat12_open_test(disk, "IDLE    BIN"));
 	
-	fat12_open_file(disk, "/VFS.BIN");
+	printf("done\n");
 }
