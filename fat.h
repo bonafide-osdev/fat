@@ -56,6 +56,12 @@ typedef struct
 	u8 bs_fsType[8];
 } __attribute__((packed)) fat32_bpb_t;
 
+typedef struct{
+	fat16_bpb_t *bpb;
+	int type; // 12, 16 or 32
+	
+}fat_disk;
+
 int fat16_format(u32 length);		// length in 512 byte sectors
 int fat32_format(u32 length);		// length in 512 byte sectors
 int fat16_detect(void);
