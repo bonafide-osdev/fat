@@ -13,6 +13,14 @@ void entry(void)
 
 	while (1)
 	{
-		i_give_up();
+		// (detects nothing yet: says so, so the VFS doesn't wait for ever)
+		thread_num sender;
+		u32 code;
+		detectfs_request request;
+		receive_ipc(&sender, &code, &request, sizeof(request), NULL, 0);
+		if (code == CODE_vfs_detect_fs)
+		{
+			send_ipc(sender, 0, NULL, 0, NULL, 0);
+		}
 	}
 }
