@@ -12,7 +12,7 @@
 #include "stdio.h"
 #include "types.h"
 #include "os.h"
-#include "uvfs.h"
+#include "vfs/vfs.h"
 #include "threads.h"
 #include "fat.h"
 #include "block.h"
