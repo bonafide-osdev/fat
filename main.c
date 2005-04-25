@@ -190,17 +190,17 @@ void entry(void){
 
 	u32 code;
 	thread_num sender;
-	detectfs_request request;
+	device_details_t request;
 	// one boot sector, kept for every request
 	static char buffer[512];
 
 	while(1){
-		receive_ipc(&sender, &code, &request, sizeof(detectfs_request), NULL, 0);
+		receive_ipc(&sender, &code, &request, sizeof(device_details_t), NULL, 0);
 		if(code == CODE_vfs_detect_fs){
-			if(request.device_handler.pid == INVALID_PID || request.device_handler.tid == INVALID_TID){
+			if(request.handler.pid == INVALID_PID || request.handler.tid == INVALID_TID){
 				printf("Invalid device handler!\n");
 				send_ipc(sender, false, NULL, 0, NULL, 0);
-			}else if(!disk_read(buffer, request.device_handler, request.did, 0, 1)){
+			}else if(!disk_read(buffer, request.handler, request.did, 0, 1)){
 				dprintf("fat: couldn't read the boot sector\n");
 				send_ipc(sender, false, NULL, 0, NULL, 0);
 			}else if(is_fat((fat16_bpb_t *)buffer)){
@@ -216,7 +216,7 @@ void entry(void){
 				}
 				memcpy(bpb, buffer, sizeof(buffer));
 				
-				disk->handler = request.device_handler;
+				disk->handler = request.handler;
 				disk->did = request.did;
 				disk->bpb = bpb;
 				disk->fat = NULL;
