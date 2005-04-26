@@ -186,7 +186,7 @@ void entry(void){
 	vfs = get_vfs();
 	
 	char name[] = "fatfs";
-	send_ipc(vfs, CODE_vfs_add_fs, name, sizeof(name), NULL, 0);
+	send_ipc(vfs, VFS_dev_add_fs, name, sizeof(name), NULL, 0);
 
 	u32 code;
 	thread_num sender;
@@ -196,7 +196,7 @@ void entry(void){
 
 	while(1){
 		receive_ipc(&sender, &code, &request, sizeof(device_details_t), NULL, 0);
-		if(code == CODE_vfs_detect_fs){
+		if(code == VFS_dev_detect_fs){
 			if(request.handler.pid == INVALID_PID || request.handler.tid == INVALID_TID){
 				printf("Invalid device handler!\n");
 				send_ipc(sender, false, NULL, 0, NULL, 0);
