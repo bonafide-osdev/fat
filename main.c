@@ -234,6 +234,34 @@ void entry(void){
 				printf("not fat volume!\n");
 				send_ipc(sender, false, NULL, 0, NULL, 0);
 			}
+		}else if(code == VFS_dev_file_op){
+//			vfs_fs_file_request *ffr = (vfs_fs_file_request *)buffer;
+//			if(ffr->type == OPEN){
+//				char *path = malloc(ffr->length + 1);
+//				receive_ipc_from(vfs, &code, path , ffr->length+1 , NULL , 0);
+				/* if(find_file(path,ffr->mimetype) == NULL){ (does the file exist)
+					if((ffr->mode & 2) == 2){ // if not
+						touch(path,ffr->mimetype); // attempt to create file
+						if(find_file(path,ffr->mimetype) == NULL){ // still not there
+							ffr->fs_id = 0; // error (cannot open file)
+							ffr->length = VFS_err_no_file; // no such file
+							send_ipc(vfs, VFS_dev_file_op,ffr, sizeof(vfs_fs_file_request), NULL, 0); // tell vfs
+						}else{ // if it got created , open normally
+							fatfs_open(ffr,path); // open the file , return the status
+						}
+					}else{ // not in write mode , WILL NOT create the file
+						ffr->fs_id = 0; // error (cannot open file)
+						ffr->length = VFS_err_no_file; // no such file
+						send_ipc(vfs, VFS_dev_file_op,ffr, sizeof(vfs_fs_file_request), NULL, 0);
+					}
+				}else{ // file exists
+					fatfs_open(ffr,path); // open the file , return the status
+				} // done
+				*/
+//				free(path);
+//			}else{ // possibly read or write
+//				dprintf("Unknown file operation 0x%x\n",ffr->type);
+//			}
 		}else{
 			dprintf("fat: unknown IPC code 0x%x\n", (unsigned)code);
 		}
