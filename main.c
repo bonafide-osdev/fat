@@ -20,6 +20,8 @@
 #include "malloc.h"
 #include "string.h"
 
+#include "debug.h"
+
 thread_num vfs;
 
 bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects){
@@ -43,9 +45,11 @@ bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32
 static bool is_fat(fat16_bpb_t *bpb){
 	if(bpb->bs_jmpboot[0] == 0xeb){
 		if(bpb->bs_jmpboot[2] != 0x90){
+			printf("Incorrect Second Byte of Bootsector jumpcode (%i)\n", bpb->bs_jmpboot[2]);
 			return false;
 		}
 	}else if(bpb->bs_jmpboot[0] != 0xe9){
+		printf("Incorrect Bootsector jumpcode (%i)\n", bpb->bs_jmpboot[0]);
 		return false;
 	}
 

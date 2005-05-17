@@ -6,34 +6,7 @@
 #include "string.h"
 #include "fat.h"
 
-
-///////////////////////////////////////////
-// Sends memory out of the parallel port, for debugging
-
-static void sendbytetolpt(unsigned char b){
-   outportb(0x378, b); // data register (+0)
-
-   unsigned char tmp = inportb(0x378 + 2); // control register (+2)
-   outportb(0x378 + 2, tmp | 1); // Set Low pulse >0.5 us to send
-   
-   for (unsigned int i = 0; i < 0xFF; i++) // should delay 0.5us (won't work on faster processors, i think)
-      __asm__ volatile("nop"::);
-
-   outportb(0x378 + 2, tmp);
-} 
-
-__attribute__((unused)) static void dump_lpt(char *location, size_t length){
-	grab_ioports(0x378, 1);
-	grab_ioports(0x378 + 2, 1);
-	
-	for(size_t i=0; i < length; i++){
-		sendbytetolpt(location[i]);
-	}
-}
-
-///////////////////////////////////////////
-
-
+#include "debug.h"
 
 // Each FAT12 entry is 12 bits: an even entry is the low 12 bits of the
 // 16 bits at its offset, an odd one the high 12
