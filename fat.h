@@ -1,6 +1,9 @@
 #ifndef fat_h
 #define fat_h
 
+#include "types.h"
+#include "os.h"
+
 typedef struct
 {
 	u8 bs_jmpboot[3];		// 0xEB, 0x??, 0x90
@@ -93,13 +96,38 @@ typedef struct{
 	u32 first_data_sect;
 	u32 rootdir_sect;
 	u32 root_dir_sectors;
-}fat_disk;
+	
+	bool exists;	// (an entry of disks in use)
+} fat_disk;
+
+// An open file
+typedef struct{
+	u16 startcluster;
+	u32 filesize;
+	
+	bool exists;	// (an entry of files in use)
+} fat_file;
+
+#define MAX_DISKS 16
+#define MAX_FILES 64
+
+// The volumes, and the open files (a file's id is its index + 1, as is a
+// volume's)
+extern fat_disk disks[MAX_DISKS];
+extern fat_file files[MAX_FILES];	//change to linked lists
+
+bool is_fat(fat16_bpb_t *bpb);
+int get_fat_type(fat_disk *disk);
+bool read_fat(fat_disk *disk);
 
 void fat12_test(fat_disk *disk);
 u16 get_fat12_entry(void *fat, u16 entry);
-// Reads a file (path as given, such as /boot/grub/menu.lst) into memory it
-// allocates; NULL if it isn't there or can't be read
-void *fat12_open(fat_disk *disk, const char *search);
+// Opens a file (path as given, such as /boot/grub/menu.lst): its id, or 0
+// if it isn't there or can't be read
+u16 fat12_open(fat_disk *disk, const char *search);
+// The whole of file fileid, in memory it allocates (*length gets its
+// length); NULL if it can't be read
+void *fat12_read(fat_disk *disk, u16 fileid, u32 *length);
 
 bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects);
 bool fat_read_sectors(fat_disk *disk, void *buffer, u32 sector, u32 count);

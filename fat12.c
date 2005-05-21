@@ -91,13 +91,22 @@ static char *fat12_read_chain(fat_disk *disk, u16 entry, u32 size, bool all_of_i
 	return data;
 }
 
-// Reads a file (path as given, such as /boot/grub/menu.lst: each name is
-// made the 8.3, space padded, upper case name FAT stores) into memory it
-// allocates; NULL if it isn't there or can't be read
-void *fat12_open(fat_disk *disk, const char *search){
+// Opens a file (path as given, such as /boot/grub/menu.lst: each name is
+// made the 8.3, space padded, upper case name FAT stores): its id, or 0 if
+// it isn't there (or is a directory) or can't be read
+u16 fat12_open(fat_disk *disk, const char *search){
 	fat_dir *dir = disk->rootdir;
 	u32 entries = disk->bpb->bpb_roots;
-	char *data = NULL;	// the directory or file last read
+	char *data = NULL;	// the directory last read
+	
+	u16 fileid;
+	for(fileid = 0; fileid < MAX_FILES; fileid++){
+		if(!files[fileid].exists) break;
+	}
+	if(fileid == MAX_FILES){
+		printf("FAT: OUT OF FILES!!!!!!\n");
+		return 0;
+	}
 	
 	while(*search){
 		if(*search == '/'){
@@ -145,10 +154,19 @@ void *fat12_open(fat_disk *disk, const char *search){
 			}
 		}
 		bool directory = found != NULL && (found->DIR_attr & 0x10) != 0;
-		if(found == NULL || (*search == '/' && !directory)){
+		// (the rest of the path: anything but slashes?)
+		bool last = search[strspn(search, "/")] == 0;
+		if(found == NULL || directory == last){
 			printf("File Not Found\n");
 			free(data);
-			return NULL;
+			return 0;
+		}
+		if(last){
+			files[fileid].startcluster = found->DIR_FstClusLO;
+			files[fileid].filesize = found->DIR_FileSize;
+			files[fileid].exists = true;
+			free(data);	// (found was in it)
+			return fileid + 1;
 		}
 		
 		u32 length;
@@ -156,18 +174,32 @@ void *fat12_open(fat_disk *disk, const char *search){
 		free(data);	// (found was in it)
 		data = next;
 		if(data == NULL){
-			return NULL;
+			return 0;
 		}
 		dir = (fat_dir *)data;
 		entries = length / sizeof(fat_dir);
 	}
 	
-	return data;
+	printf("File Not Found\n");	// (no name: the root)
+	free(data);
+	return 0;
+}
+
+void *fat12_read(fat_disk *disk, u16 fileid, u32 *length){
+	if(fileid == 0 || fileid > MAX_FILES || !files[fileid - 1].exists){
+		return NULL;
+	}
+	return fat12_read_chain(disk, files[fileid - 1].startcluster, files[fileid - 1].filesize, false, length);
 }
 
 //a test, temporary
 void fat12_test(fat_disk *disk){
-	char *file = fat12_open(disk, "/boot/grub/menu.lst");
+	u16 fileid = fat12_open(disk, "/boot/grub/menu.lst");
+	
+	printf("%u\n", (unsigned)fileid);
+	
+	u32 length;
+	char *file = fat12_read(disk, fileid, &length);
 	if(file != NULL){
 		printf("%s\n", file);
 		free(file);
