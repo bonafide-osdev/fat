@@ -181,7 +181,16 @@ static bool read_fat(fat_disk *disk){
 		return false;
 	}
 	
-	return fat_read_sectors(disk, disk->fat, disk->bpb->bpb_reservedSectors, disk->fatsize);
+	if(!fat_read_sectors(disk, disk->fat, disk->bpb->bpb_reservedSectors, disk->fatsize)){
+		return false;
+	}
+	
+	printf("reading root dir (sector %u)\n", (unsigned)disk->rootdir_sect);
+	disk->rootdir = malloc(disk->root_dir_sectors * disk->bpb->bpb_bytesPerSector);
+	if(disk->rootdir == NULL){
+		return false;
+	}
+	return fat_read_sectors(disk, disk->rootdir, disk->rootdir_sect, disk->root_dir_sectors);
 }
 
 void entry(void){

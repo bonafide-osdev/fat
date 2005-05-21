@@ -97,7 +97,9 @@ typedef struct{
 
 void fat12_test(fat_disk *disk);
 u16 get_fat12_entry(void *fat, u16 entry);
-void *fat12_open_test(fat_disk *disk, const char *search);
+// Reads a file (path as given, such as /boot/grub/menu.lst) into memory it
+// allocates; NULL if it isn't there or can't be read
+void *fat12_open(fat_disk *disk, const char *search);
 
 bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects);
 bool fat_read_sectors(fat_disk *disk, void *buffer, u32 sector, u32 count);
