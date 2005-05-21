@@ -4,6 +4,7 @@
 #include "os.h"
 #include "io.h"
 #include "string.h"
+#include "ctype.h"
 #include "fat.h"
 
 #include "debug.h"
@@ -40,9 +41,35 @@ __attribute__((unused)) static void print_FileName(fat_dir *dir, u32 entries){
 	}
 }
 
-// Reads a file in the root directory (name as stored: 8.3, space padded),
-// into memory it allocates; NULL if it isn't there or can't be read
+// Reads a file in the root directory (name as given, such as idle.bin: it is
+// made the 8.3, space padded, upper case name FAT stores), into memory it
+// allocates; NULL if it isn't there or can't be read
 void *fat12_open_test(fat_disk *disk, const char *search){
+	char fatname[12];
+	memset(fatname, ' ', 11);
+	fatname[11] = 0;
+	
+	for(int n = 0; n < 8; n++){
+		if(*search == 0 || *search == '.' || *search == '/'){
+			break;
+		}
+		fatname[n] = (char)toupper((unsigned char)*search);
+		search++;
+	}
+	
+	if(*search == '.'){
+		search++;
+		for(int j = 0; j < 3; j++){
+			if(*search == 0 || *search == '/'){
+				break;
+			}
+			fatname[8 + j] = (char)toupper((unsigned char)*search);
+			search++;
+		}
+	}
+	
+	printf("fatname: |%s|\n", fatname);
+	
 	fat_dir *dir = disk->rootdir;
 	fat_dir *found = NULL;
 	
@@ -50,7 +77,7 @@ void *fat12_open_test(fat_disk *disk, const char *search){
 		if(dir[i].DIR_name[0] == 0){
 			break;	// no entries after this one
 		}
-		if(memcmp(dir[i].DIR_name , search, 11) == 0){
+		if(memcmp(dir[i].DIR_name , fatname, 11) == 0){
 			printf("found!\n");
 			found = &dir[i];
 			break;
@@ -109,7 +136,7 @@ void fat12_test(fat_disk *disk){
 		return;
 	}
 	
-	free(fat12_open_test(disk, "IDLE    BIN"));
+	free(fat12_open_test(disk, "idle.bin"));
 	
 	printf("done\n");
 }
