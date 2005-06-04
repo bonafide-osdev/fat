@@ -128,6 +128,7 @@ u16 fat12_open(fat_disk *disk, const char *search);
 // The whole of file fileid, in memory it allocates (*length gets its
 // length); NULL if it can't be read
 void *fat12_read(fat_disk *disk, u16 fileid, u32 *length);
+bool fat12_size(u16 fileid, u32 *size);
 
 bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects);
 bool fat_read_sectors(fat_disk *disk, void *buffer, u32 sector, u32 count);

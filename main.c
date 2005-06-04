@@ -176,6 +176,19 @@ static void file_read(vfs_fs_file_request *ffr){
 	free(fdata);
 }
 
+// Answers with the size of the open file ffr->fs_id (stdio asks, to buffer
+// it: svn r696)
+static void file_size(vfs_fs_file_request *ffr){
+	u32 size;
+	if(fat12_size((u16)ffr->fs_id, &size)){
+		ffr->length = size;
+	}else{
+		ffr->fs_id = 0; // error
+		ffr->length = VFS_err_invalid_file_handler;
+	}
+	send_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
+}
+
 void entry(void){
 	set_ipc_name("fatfs");
 	
@@ -209,8 +222,14 @@ void entry(void){
 				file_open(&request.file);
 			}else if(request.file.type == READ){
 				file_read(&request.file);
+			}else if(request.file.type == GETFILESZ){
+				file_size(&request.file);
 			}else{
+				// (answered, so whoever asked isn't left waiting)
 				dprintf("Unknown file operation 0x%x\n", (unsigned)request.file.type);
+				request.file.fs_id = 0; // error
+				request.file.length = VFS_err_invalid_file_handler;
+				send_ipc(vfs, VFS_dev_file_op, &request.file, sizeof(vfs_fs_file_request), NULL, 0);
 			}
 		}else{
 			dprintf("fat: unknown IPC code 0x%x\n", (unsigned)code);

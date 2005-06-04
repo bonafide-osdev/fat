@@ -192,6 +192,15 @@ void *fat12_read(fat_disk *disk, u16 fileid, u32 *length){
 	return fat12_read_chain(disk, files[fileid - 1].startcluster, files[fileid - 1].filesize, false, length);
 }
 
+// The size of the open file fileid: false if it isn't open
+bool fat12_size(u16 fileid, u32 *size){
+	if(fileid == 0 || fileid > MAX_FILES || !files[fileid - 1].exists){
+		return false;
+	}
+	*size = files[fileid - 1].filesize;
+	return true;
+}
+
 //a test, temporary
 void fat12_test(fat_disk *disk){
 	u16 fileid = fat12_open(disk, "/boot/grub/menu.lst");
