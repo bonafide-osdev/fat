@@ -21,24 +21,6 @@
 
 thread_num vfs;
 
-bool disk_read(char *buffer, thread_num device_handler, u32 did, u32 sector, u32 numsects){
-	u32 code;
-
-	struct block_request diskrequest;
-	diskrequest.did = did;
-	diskrequest.sector = sector;
-	diskrequest.nbsector = numsects;
-	
-	send_ipc(device_handler, CODE_disk_read, &diskrequest, sizeof(struct block_request), NULL, 0);
-
-	// (the reply can come from any of the driver's threads: the IDE driver's
-	// interrupt thread answers, as in ext2 from svn r503)
-	device_handler.tid = INVALID_TID;
-	receive_ipc_from(device_handler, &code, buffer, (numsects * 512), NULL, 0);
-	
-	return code == 1;
-}
-
 // Read count of the volume's sectors from sector into buffer (the block
 // drivers read 512 byte sectors)
 bool fat_read_sectors(fat_disk *disk, void *buffer, u32 sector, u32 count){
