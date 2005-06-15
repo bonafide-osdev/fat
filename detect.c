@@ -141,5 +141,8 @@ bool read_fat(fat_disk *disk){
 	if(disk->rootdir == NULL){
 		return false;
 	}
-	return fat_read_sectors(disk, disk->rootdir, disk->rootdir_sect, disk->root_dir_sectors);
+	if (!fat_read_sectors(disk, disk->rootdir, disk->rootdir_sect, disk->root_dir_sectors))
+		return false;
+	printf("done\n");	// (svn r748)
+	return true;
 }
