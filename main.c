@@ -19,7 +19,7 @@
 
 #include "debug.h"
 
-thread_num vfs;
+pid_t vfs;
 
 // Read count of the volume's sectors from sector into buffer (the block
 // drivers read 512 byte sectors)
@@ -52,7 +52,7 @@ static u32 detect(device_details_t *request){
 	// one boot sector, kept for every request
 	static char buffer[512];
 	
-	if(request->handler.pid == INVALID_PID || request->handler.tid == INVALID_TID){
+	if(request->handler == INVALID_PID){
 		printf("Invalid device handler!\n");
 		return 0;
 	}
@@ -107,10 +107,10 @@ static u32 detect(device_details_t *request){
 
 // Opens the file ffr asks for (its path follows, from the VFS), and answers
 static void file_open(vfs_fs_file_request *ffr){
-	u32 code;
 	static char path[MAX_PATH];
 	
-	receive_ipc_from(vfs, &code, path, sizeof(path), NULL, 0);
+	struct ipc_mesg ipc_in = { .to = vfs, .copy_data = path, .copy_length = sizeof(path) };
+	receive_ipc(&ipc_in);
 	path[sizeof(path) - 1] = '\0';
 	printf("open(%s)\n", path);
 	
@@ -121,7 +121,7 @@ static void file_open(vfs_fs_file_request *ffr){
 		printf("%s: no such file or directory\n", path);
 		ffr->length = VFS_err_no_file; // no such file
 	}
-	send_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
+	post_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
 }
 
 // Reads ffr->length bytes from ffr->offset of the open file ffr->fs_id,
@@ -146,7 +146,7 @@ static void file_read(vfs_fs_file_request *ffr){
 		void *temp_buff = virt_alloc(size);
 		if(temp_buff != NULL){
 			memcpy(temp_buff, fdata + ffr->offset, size);
-			send_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), temp_buff, size);
+			post_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), temp_buff, size);
 			virt_free(temp_buff, size);
 			free(fdata);
 			return;
@@ -154,7 +154,7 @@ static void file_read(vfs_fs_file_request *ffr){
 		ffr->fs_id = 0; // error
 		ffr->length = VFS_err_file_data_oor;
 	}
-	send_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
+	post_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
 	free(fdata);
 }
 
@@ -168,7 +168,7 @@ static void file_size(vfs_fs_file_request *ffr){
 		ffr->fs_id = 0; // error
 		ffr->length = VFS_err_invalid_file_handler;
 	}
-	send_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
+	post_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
 }
 
 void entry(void){
@@ -184,10 +184,8 @@ void entry(void){
 	vfs = get_vfs();
 	
 	char name[] = "fatfs";
-	send_ipc(vfs, VFS_dev_add_fs, name, sizeof(name), NULL, 0);
+	post_ipc(vfs, VFS_dev_add_fs, name, sizeof(name), NULL, 0);
 
-	u32 code;
-	thread_num sender;
 	// what the VFS sends: a drive to detect, or a file operation
 	union {
 		device_details_t device;
@@ -195,10 +193,13 @@ void entry(void){
 	} request;
 
 	while(1){
-		receive_ipc(&sender, &code, &request, sizeof(request), NULL, 0);
+		struct ipc_mesg ipc_in = { .to = INVALID_PID, .copy_data = &request, .copy_length = sizeof(request) };
+		receive_ipc(&ipc_in);
+		pid_t sender = ipc_in.to;
+		u32 code = ipc_in.message;
 		
 		if(code == VFS_dev_detect_fs){
-			send_ipc(sender, detect(&request.device), NULL, 0, NULL, 0);
+			post_ipc(sender, detect(&request.device), NULL, 0, NULL, 0);
 		}else if(code == VFS_dev_file_op){
 			if(request.file.type == OPEN){
 				file_open(&request.file);
@@ -211,7 +212,7 @@ void entry(void){
 				dprintf("Unknown file operation 0x%x\n", (unsigned)request.file.type);
 				request.file.fs_id = 0; // error
 				request.file.length = VFS_err_invalid_file_handler;
-				send_ipc(vfs, VFS_dev_file_op, &request.file, sizeof(vfs_fs_file_request), NULL, 0);
+				post_ipc(vfs, VFS_dev_file_op, &request.file, sizeof(vfs_fs_file_request), NULL, 0);
 			}
 		}else{
 			dprintf("fat: unknown IPC code 0x%x\n", (unsigned)code);

@@ -83,7 +83,7 @@ typedef struct{
 } __attribute__((packed)) fat_dir;
 
 typedef struct{
-	thread_num handler;
+	pid_t handler;
 	u32 did;
 	
 	fat16_bpb_t *bpb;
