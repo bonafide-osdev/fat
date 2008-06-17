@@ -1,7 +1,10 @@
 MODULE_NAME = fat
-C_CODE = main.c fat12.c debug.c detect.c
-ASM_CODE = 
-CLEAN = 
+C_CODE = main.c detect.c fat12.c sd.c
+ASM_CODE =
+CLEAN =
 ALL_TARGETS =
+
+LDOPTS = $(STAGING)/lib/libdevmgr.a
+ALL_OBJS = $(STAGING)/lib/libdevmgr.a
 
 include $(BUILD_HELPERS)/Makefile.user

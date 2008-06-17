@@ -1,221 +1,136 @@
-/*******************************************************************
- ** A FAT12 driver for bfos                                       **
- **                                                               **
- ** TODO: Fat 16 and 32 are currently unsupported.                **
- **                                                               **
- ** By John Hawthorn                                              **
- *******************************************************************/
+//              ---- main.c ----
+// this source code (making up part of the FAT driver)
+// is copyright 2008 John Hawthorn and ScottNZ LTD, ALL RIGHTS RESERVED
+// this code is covered by the BGL (BFOS Global License)
 
+// A FAT12 (and FAT16) driver for bfos
+//
+// TODO: Fat 32 is currently unsupported, and so is writing.
+//
+// By John Hawthorn
+
+#include "sys/os.h"
 #include "stdio.h"
-#include "types.h"
-#include "os.h"
-#include "vfs/vfs.h"
-#include "threads.h"
+#include "stdlib.h"
+#include "devmgr/devmgr.h"
+
 #include "fat.h"
-#include "block.h"
-#include "diag.h"
-#include "malloc.h"
-#include "string.h"
 
-#include "debug.h"
+// Any of the packets that devmgr or VFS sends
+union packet {
+	devmgr_packet header; // (VFS's is the same)
+	devmgr_driver_engine_connect engine;
+	vfs_fs_is_disk is_disk;
+	char data[sizeof(vfs_fs_is_disk) + VFS_DISK_READ_MAX];
+};
 
-pid_t vfs;
+static cap_id vfs = { 0 }; // (once it has us)
 
-// Read count of the volume's sectors from sector into buffer (the block
-// drivers read 512 byte sectors)
-bool fat_read_sectors(fat_disk *disk, void *buffer, u32 sector, u32 count){
-	u32 per_sector = disk->bpb->bpb_bytesPerSector / 512;
-	
-	for(u32 i = 0; i < count * per_sector; i++){
-		if(!disk_read((char *)buffer + i * 512, disk->handler, disk->did, sector * per_sector + i, 1)){
-			return false;
-		}
+static void engine_connected(cap_id engine){
+	vfs = engine;
+	const vfs_fs_register vfr = {
+		.header = { VFS_FS_REGISTER, sizeof(vfr) - sizeof(vfs_packet) },
+		.read = true,
+		.write = false, // (not yet)
+		.disk = true,
+	};
+	if(!ipc_reply(vfs, (void *)&vfr, sizeof(vfr), NULL, 0)){
+		printf("FAT: couldn't talk to VFS\n");
 	}
-	return true;
 }
 
-fat_disk disks[MAX_DISKS];
-fat_file files[MAX_FILES];
-
-// The volume a request from the VFS is for (its id, from our answer to
-// VFS_dev_detect_fs, is the index + 1): NULL if there isn't one
-static fat_disk *find_disk(u32 fs_dev_id){
-	if(fs_dev_id == 0 || fs_dev_id > MAX_DISKS || !disks[fs_dev_id - 1].exists){
-		return NULL;
+// Say something about this disk. (start and count are only for a request)
+static void answer(const vfs_fs_is_disk *about, vfs_fs_is_disk_state state, u64 start, u32 count){
+	vfs_fs_is_disk vfid = {
+		.header = { VFS_FS_IS_DISK, sizeof(vfid) - sizeof(vfs_packet) },
+		.state = state,
+		.id = about->id,
+		.start = start,
+		.count = count,
+	};
+	if(!ipc_reply(vfs, &vfid, sizeof(vfid), NULL, 0)){
+		printf("FAT: couldn't talk to VFS\n");
 	}
-	return &disks[fs_dev_id - 1];
 }
 
-// Detects whether request's drive holds a FAT volume: its id (from 1) if it
-// does, and it's read, else 0
-static u32 detect(device_details_t *request){
-	// one boot sector, kept for every request
-	static char buffer[512];
-	
-	if(request->handler == INVALID_PID){
-		printf("Invalid device handler!\n");
-		return 0;
+// What we said yes to, and VFS hasn't given us yet
+struct accepted {
+	struct accepted *next;
+	u32 id;
+	fat_disk disk;
+};
+
+static struct accepted *accepted = NULL;
+
+static void check_disk(const vfs_fs_is_disk *vfid){
+	struct accepted *a = malloc(sizeof(struct accepted));
+	if(a == NULL || !fat_check(vfid->data, vfid->blocks, &a->disk)){
+		free(a);
+		answer(vfid, vfs_fs_is_disk_reject, 0, 0);
+		return;
 	}
-	if(!disk_read(buffer, request->handler, request->did, 0, 1)){
-		dprintf("fat: couldn't read the boot sector\n");
-		return 0;
-	}
-	if(!is_fat((fat16_bpb_t *)buffer)){
-		printf("not fat volume!\n");
-		return 0;
-	}
-	
-	int i;
-	for(i = 0; i < MAX_DISKS; i++){
-		if(!disks[i].exists) break;
-	}
-	if(i == MAX_DISKS){
-		printf("FAT: OUT OF DISKS!!!!!!\n");
-		return 0;
-	}
-	
-	// kept, for reading the volume later
-	fat_disk *disk = &disks[i];
-	fat16_bpb_t *bpb = malloc(sizeof(buffer));
-	if(bpb == NULL){
-		return 0;
-	}
-	memcpy(bpb, buffer, sizeof(buffer));
-	
-	disk->handler = request->handler;
-	disk->did = request->did;
-	disk->bpb = bpb;
-	disk->fat = NULL;
-	disk->rootdir = NULL;
-	
-	disk->type = get_fat_type(disk);
-	printf("fat %d detected\n", disk->type);
-	
-	// (only FAT12 is read)
-	if(disk->type != 12 || !read_fat(disk)){
-		free(disk->fat);
-		free(disk->rootdir);
-		free(bpb);
-		return 0;
-	}
-	disk->exists = true;
-	
-	//fat12_test(disk);
-	
-	return (u32)i + 1;
+	a->id = vfid->id;
+	a->next = accepted;
+	accepted = a;
+	answer(vfid, vfs_fs_is_disk_accept, 0, 0);
 }
 
-// Opens the file ffr asks for (its path follows, from the VFS), and answers
-static void file_open(vfs_fs_file_request *ffr){
-	static char path[MAX_PATH];
-	
-	struct ipc_mesg ipc_in = { .to = vfs, .copy_data = path, .copy_length = sizeof(path) };
-	receive_ipc(&ipc_in);
-	path[sizeof(path) - 1] = '\0';
-	printf("open(%s)\n", path);
-	
-	fat_disk *disk = find_disk(ffr->fs_dev_id);
-	ffr->fs_id = disk == NULL ? 0 : fat12_open(disk, path);
-	
-	if(ffr->fs_id == 0){
-		printf("%s: no such file or directory\n", path);
-		ffr->length = VFS_err_no_file; // no such file
-	}
-	post_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
-}
-
-// Reads ffr->length bytes from ffr->offset of the open file ffr->fs_id,
-// and answers with them (fewer if the file ends first)
-static void file_read(vfs_fs_file_request *ffr){
-	fat_disk *disk = find_disk(ffr->fs_dev_id);
-	u32 length = 0;
-	char *fdata = disk == NULL ? NULL : fat12_read(disk, (u16)ffr->fs_id, &length);
-	
-	if(fdata == NULL){
-		ffr->fs_id = 0; // error
-		ffr->length = VFS_err_invalid_file_handler;
-	}else if(ffr->offset > length){
-		ffr->fs_id = 0; // error
-		ffr->length = VFS_err_file_data_oor;
-	}else if(ffr->length > length - ffr->offset){
-		ffr->length = length - ffr->offset; // (only what's there: a short read)
-	}
-	
-	if(ffr->fs_id != 0 && ffr->length != 0){
-		size_t size = (size_t)ffr->length;
-		void *temp_buff = virt_alloc(size);
-		if(temp_buff != NULL){
-			memcpy(temp_buff, fdata + ffr->offset, size);
-			post_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), temp_buff, size);
-			virt_free(temp_buff, size);
-			free(fdata);
+static void got_disk(const vfs_fs_is_disk *vfid, cap_id cap){
+	for(struct accepted **p = &accepted; *p != NULL; p = &(*p)->next){
+		struct accepted *a = *p;
+		if(a->id == vfid->id){
+			*p = a->next;
+			a->disk.driver = cap;
+			a->disk.localid = vfid->localid;
+			sd_add_disk(&a->disk);
+			free(a);
 			return;
 		}
-		ffr->fs_id = 0; // error
-		ffr->length = VFS_err_file_data_oor;
 	}
-	post_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
-	free(fdata);
+	printf("FAT: VFS gave us a disk that isn't ours\n");
 }
 
-// Answers with the size of the open file ffr->fs_id (stdio asks, to buffer
-// it: svn r696)
-static void file_size(vfs_fs_file_request *ffr){
-	u32 size;
-	if(fat12_size((u16)ffr->fs_id, &size)){
-		ffr->length = size;
-	}else{
-		ffr->fs_id = 0; // error
-		ffr->length = VFS_err_invalid_file_handler;
-	}
-	post_ipc(vfs, VFS_dev_file_op, ffr, sizeof(vfs_fs_file_request), NULL, 0);
-}
-
-void entry(void){
-	set_ipc_name("fatfs");
-	
-	for(int i = 0; i < MAX_DISKS; i++){
-		disks[i].exists = false;
-	}
-	for(int i = 0; i < MAX_FILES; i++){
-		files[i].exists = false;
-	}
-
-	vfs = get_vfs();
-	
-	char name[] = "fatfs";
-	post_ipc(vfs, VFS_dev_add_fs, name, sizeof(name), NULL, 0);
-
-	// what the VFS sends: a drive to detect, or a file operation
-	union {
-		device_details_t device;
-		vfs_fs_file_request file;
-	} request;
-
-	while(1){
-		struct ipc_mesg ipc_in = { .to = INVALID_PID, .copy_data = &request, .copy_length = sizeof(request) };
-		receive_ipc(&ipc_in);
-		pid_t sender = ipc_in.to;
-		u32 code = ipc_in.message;
-		
-		if(code == VFS_dev_detect_fs){
-			post_ipc(sender, detect(&request.device), NULL, 0, NULL, 0);
-		}else if(code == VFS_dev_file_op){
-			if(request.file.type == OPEN){
-				file_open(&request.file);
-			}else if(request.file.type == READ){
-				file_read(&request.file);
-			}else if(request.file.type == GETFILESZ){
-				file_size(&request.file);
-			}else{
-				// (answered, so whoever asked isn't left waiting)
-				dprintf("Unknown file operation 0x%x\n", (unsigned)request.file.type);
-				request.file.fs_id = 0; // error
-				request.file.length = VFS_err_invalid_file_handler;
-				post_ipc(vfs, VFS_dev_file_op, &request.file, sizeof(vfs_fs_file_request), NULL, 0);
-			}
+static void is_disk(const vfs_fs_is_disk *vfid, size_t size, cap_id cap){
+	if(vfid->state == vfs_fs_is_disk_inform){
+		if(vfid->block_size == SECTOR){
+			answer(vfid, vfs_fs_is_disk_req, 0, 1);
 		}else{
-			dprintf("fat: unknown IPC code 0x%x\n", (unsigned)code);
+			answer(vfid, vfs_fs_is_disk_reject, 0, 0);
+		}
+	}else if(vfid->state == vfs_fs_is_disk_data){
+		if(vfid->count == 1 && vfid->start == 0 && size == sizeof(*vfid) + SECTOR){
+			check_disk(vfid);
+		}else{
+			answer(vfid, vfs_fs_is_disk_reject, 0, 0);
+		}
+	}else if(vfid->state == vfs_fs_is_disk_accept && cap.id != 0){
+		got_disk(vfid, cap);
+	}else{
+		printf("FAT: Unknown state (%u) of vfs_fs_is_disk message\n", (unsigned)vfid->state);
+	}
+}
+
+int main(void){
+	if(!devmgr_driv_init("FAT", "FS", "DISK")){
+		printf("FAT: FAILED TO INIT DevMgr\n");
+		return 1;
+	}
+	if(devmgr_dev_add_nonPnP(1) == 0){
+		printf("FAT: devmgr doesn't want us\n");
+		return 1;
+	}
+	while(1){
+		static union packet p;
+		cap_id from = { CAP_ALL }, cap = { 0 };
+		size_t size = ipc_recv(&from, &p, sizeof(p), &cap, 1, true);
+		if(size == 0){
+			yield(); // (NPM's doesn't wait)
+		}else if(from.id == devmgr_get_cap().id && size == sizeof(p.engine) && p.header.type == DEVMGR_DRIVER_ENGINE_CONNECT){
+			engine_connected(p.engine.cap);
+		}else if(from.id == vfs.id && size >= sizeof(p.is_disk) && p.header.type == VFS_FS_IS_DISK){
+			is_disk(&p.is_disk, size, cap);
+		}else{
+			printf("FAT: not sure what to do with 0x%x (%u bytes)\n", (unsigned)p.header.type, (unsigned)size);
 		}
 	}
 }
