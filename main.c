@@ -22,8 +22,8 @@ union packet {
 	devmgr_packet header; // (VFS's is the same)
 	devmgr_driver_engine_connect engine;
 	vfs_fs_is_disk is_disk;
-	vfs_file_read file;
-	char data[sizeof(vfs_fs_is_disk) + VFS_DISK_READ_MAX];
+	vfs_file_ask file;
+	char data[sizeof(vfs_file_ask) + VFS_FILE_READ_MAX]; // (the biggest)
 };
 
 static cap_id vfs = { 0 }; // (once it has us)
@@ -114,13 +114,30 @@ static void is_disk(const vfs_fs_is_disk *vfid, size_t size, cap_id cap){
 	}
 }
 
+// Files can't be written yet: say so, but only if we have it (or it's to be made here)
+static void write_file(const vfs_file_ask *ask){
+	vfs_file_answer a = {
+		.header = { VFS_FILE_WRITE, sizeof(a) - sizeof(vfs_packet) },
+		.uid = ask->uid,
+		.status = (ask->flags & VFS_FILE_CREATE) ? vfs_file_read_only : vfs_file_not_found,
+	};
+	fat_disk *disk = sd_find(ask->disk);
+	fat_dir file;
+	if(disk != NULL && memchr(ask->path, '\0', sizeof(ask->path)) != NULL && fat_find(disk, ask->path, &file)){
+		a.status = (ask->flags & VFS_FILE_NEW) ? vfs_file_exists : vfs_file_read_only;
+	}
+	if(!ipc_reply(vfs, &a, sizeof(a), NULL, 0)){
+		printf("FAT: couldn't talk to VFS\n");
+	}
+}
+
 // VFS wants some of a file, for a program
-static void read_file(const vfs_file_read *vfr){
+static void read_file(const vfs_file_ask *vfr){
 	static union {
-		vfs_file_read_reply reply;
-		char data[sizeof(vfs_file_read_reply) + VFS_FILE_READ_MAX];
+		vfs_file_answer reply;
+		char data[sizeof(vfs_file_answer) + VFS_FILE_READ_MAX];
 	} r;
-	r.reply = (vfs_file_read_reply){ .uid = vfr->uid, .status = vfs_file_not_found };
+	r.reply = (vfs_file_answer){ .uid = vfr->uid, .status = vfs_file_not_found };
 	fat_disk *disk = sd_find(vfr->disk);
 	fat_dir file;
 	if(disk != NULL && memchr(vfr->path, '\0', sizeof(vfr->path)) != NULL && fat_find(disk, vfr->path, &file)){
@@ -162,6 +179,8 @@ int main(void){
 			is_disk(&p.is_disk, size, cap);
 		}else if(from.id == vfs.id && size == sizeof(p.file) && p.header.type == VFS_FILE_READ){
 			read_file(&p.file);
+		}else if(from.id == vfs.id && size >= sizeof(p.file) && p.header.type == VFS_FILE_WRITE){
+			write_file(&p.file);
 		}else{
 			printf("FAT: not sure what to do with 0x%x (%u bytes)\n", (unsigned)p.header.type, (unsigned)size);
 		}
