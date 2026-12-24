@@ -9,6 +9,7 @@
 
 #include "fat.h"
 
+#define PER_SECTOR (SECTOR / sizeof(fat_dir))
 #define DIR_MAX (1024 * 1024) // (in bytes. They can have 65536 entries, which is twice this, but don't)
 
 // Is this what a directory entry is called ? (FAT's names are all in capitals)
@@ -23,36 +24,60 @@ static bool is_name(const fat_dir *entry, const char *name, size_t length){
 	return ours[length] == '\0';
 }
 
-static bool find_in(const fat_dir *entries, size_t count, const char *name, size_t length, fat_dir *found){
+// (index: which one it is)
+static bool find_in(const fat_dir *entries, size_t count, const char *name, size_t length, fat_dir *found, size_t *index){
 	for(size_t i = 0; i < count && entries[i].DIR_name[0] != 0; i++){
 		if(entries[i].DIR_name[0] != 0xE5 && !(entries[i].DIR_attr & ATTR_VOLUME_ID) && is_name(&entries[i], name, length)){
 			*found = entries[i];
+			*index = i;
 			return true;
 		}
 	}
 	return false;
 }
 
-// Find something in a directory that isn't the root one
-static bool find_in_dir(fat_disk *disk, const fat_dir *dir, const char *name, size_t length, fat_dir *found){
+// Find something in the root directory
+static bool find_in_root(const fat_disk *disk, const char *name, size_t length, fat_dir *found, fat_place *place){
+	size_t index;
+	if(!find_in(disk->rootdir, disk->rootdir_size * PER_SECTOR, name, length, found, &index)){
+		return false;
+	}
+	*place = (fat_place){ disk->rootdir_sect + index / PER_SECTOR, index % PER_SECTOR };
+	return true;
+}
+
+// and in one that isn't
+static bool find_in_dir(fat_disk *disk, const fat_dir *dir, const char *name, size_t length, fat_dir *found, fat_place *place){
 	const size_t cluster = (size_t)disk->sectors_per_cluster * SECTOR;
 	char *entries = malloc(cluster);
 	bool ok = false, more = (entries != NULL);
-	for(size_t at = 0; more && !ok && at < DIR_MAX; at += cluster){
+	u32 current = dir->DIR_FstClusLO;
+	for(size_t at = 0; more && !ok && at < DIR_MAX; at += cluster, current = fat_next(disk, current)){
 		// (their sizes are 0: they end when their clusters do)
-		more = fat_read_at(disk, dir->DIR_FstClusLO, at, entries, cluster) == cluster;
-		ok = more && find_in((const fat_dir *)entries, cluster / sizeof(fat_dir), name, length, found);
+		size_t index = 0;
+		more = fat_read_at(disk, current, 0, entries, cluster) == cluster;
+		ok = more && find_in((const fat_dir *)entries, cluster / sizeof(fat_dir), name, length, found, &index);
+		if(ok){
+			*place = (fat_place){ fat_sector(disk, current) + index / PER_SECTOR, index % PER_SECTOR };
+		}
 	}
 	free(entries);
 	return ok;
 }
 
-// Find a file, or a directory. in_root: it's the root one (so found isn't anything)
-static bool find_any(fat_disk *disk, const char *path, fat_dir *found, bool *in_root){
+// Find a file, or a directory, from this much of a path. in_root: it's the root one (so found and
+// place aren't anything)
+static bool find_any(fat_disk *disk, const char *path, size_t path_length, fat_dir *found, fat_place *place, bool *in_root){
+	const char *end = path + path_length;
 	*in_root = true;
 	while(1){
-		path += strspn(path, "/");
-		const size_t length = strcspn(path, "/");
+		while(path < end && *path == '/'){
+			path++;
+		}
+		size_t length = 0;
+		while(path + length < end && path[length] != '/'){
+			length++;
+		}
 		if(length == 0){
 			return true;
 		}
@@ -60,23 +85,33 @@ static bool find_any(fat_disk *disk, const char *path, fat_dir *found, bool *in_
 		if(!*in_root){
 			dir = *found;
 		}
-		if(!(*in_root ? find_in(disk->rootdir, disk->rootdir_size * (SECTOR / sizeof(fat_dir)), path, length, found)
-		              : find_in_dir(disk, &dir, path, length, found))){
+		if(!(*in_root ? find_in_root(disk, path, length, found, place) : find_in_dir(disk, &dir, path, length, found, place))){
 			return false;
 		}
 		path += length;
 		if(!(found->DIR_attr & ATTR_DIRECTORY)){
 			*in_root = false;
-			return *path == '\0';
+			return path == end;
 		}
 		// (".." of one that's in the root is cluster 0)
 		*in_root = (found->DIR_FstClusLO == 0);
 	}
 }
 
-bool fat_find(fat_disk *disk, const char *path, fat_dir *found){
+bool fat_find(fat_disk *disk, const char *path, fat_dir *found, fat_place *place){
 	bool in_root;
-	return find_any(disk, path, found, &in_root) && !in_root && !(found->DIR_attr & ATTR_DIRECTORY);
+	return find_any(disk, path, strlen(path), found, place, &in_root) && !in_root && !(found->DIR_attr & ATTR_DIRECTORY);
+}
+
+bool fat_find_dir(fat_disk *disk, const char *path, size_t length, u32 *cluster){
+	fat_dir dir;
+	fat_place place;
+	bool in_root;
+	if(!find_any(disk, path, length, &dir, &place, &in_root) || (!in_root && !(dir.DIR_attr & ATTR_DIRECTORY))){
+		return false;
+	}
+	*cluster = in_root ? 0 : dir.DIR_FstClusLO;
+	return true;
 }
 
 static vfs_file_entry about(const fat_dir *entry){
@@ -118,12 +153,13 @@ static bool list_some(struct list *list, const fat_dir *entries, size_t count){
 int fat_list(fat_disk *disk, const char *path, size_t first, vfs_file_entry *to, size_t max){
 	struct list list = { .to = to, .skip = first, .max = max };
 	fat_dir dir;
+	fat_place place;
 	bool in_root;
-	if(!find_any(disk, path, &dir, &in_root)){
+	if(!find_any(disk, path, strlen(path), &dir, &place, &in_root)){
 		return -1;
 	}
 	if(in_root){
-		list_some(&list, disk->rootdir, disk->rootdir_size * (SECTOR / sizeof(fat_dir)));
+		list_some(&list, disk->rootdir, disk->rootdir_size * PER_SECTOR);
 	}else if(!(dir.DIR_attr & ATTR_DIRECTORY)){
 		list_some(&list, &dir, 1);
 	}else{

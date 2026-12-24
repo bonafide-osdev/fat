@@ -21,12 +21,11 @@ void fat_name(const fat_dir *entry, char name[13]){
 	name[length] = '\0';
 }
 
-static bool is_cluster(const fat_disk *disk, u32 cluster){
+bool fat_is_cluster(const fat_disk *disk, u32 cluster){
 	return cluster >= 2 && cluster < disk->clusters + 2;
 }
 
-// Which cluster is after this one. (If it's the end, what this says isn't a cluster)
-static u32 next_cluster(const fat_disk *disk, u32 cluster){
+u32 fat_next(const fat_disk *disk, u32 cluster){
 	size_t at = (disk->type == 12) ? cluster + cluster / 2 : cluster * 2;
 	if(at + 1 >= (size_t)disk->fat_size * SECTOR){
 		return 0;
@@ -38,18 +37,22 @@ static u32 next_cluster(const fat_disk *disk, u32 cluster){
 	return (cluster & 1) ? entry >> 4 : entry & 0xFFF; // (each is a byte and a half)
 }
 
+u32 fat_sector(const fat_disk *disk, u32 cluster){
+	return disk->first_data_sect + (cluster - 2) * disk->sectors_per_cluster;
+}
+
 size_t fat_read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size_t max){
 	const u32 per_cluster = disk->sectors_per_cluster;
 	size_t done = 0;
 	u32 sector = offset / SECTOR; // (in this cluster, or after it)
 	size_t skip = offset % SECTOR;
-	while(done < max && is_cluster(disk, cluster)){
+	while(done < max && fat_is_cluster(disk, cluster)){
 		if(sector >= per_cluster){
 			sector -= per_cluster;
-			cluster = next_cluster(disk, cluster);
+			cluster = fat_next(disk, cluster);
 			continue;
 		}
-		const u32 first = disk->first_data_sect + (cluster - 2) * per_cluster + sector;
+		const u32 first = fat_sector(disk, cluster) + sector;
 		if(skip == 0 && max - done >= SECTOR){
 			// As many whole ones as there are
 			u32 count = (max - done) / SECTOR;

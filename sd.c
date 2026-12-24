@@ -49,6 +49,56 @@ static bool read_some(fat_disk *disk, u64 block, u32 count, void *to){
 	return false;
 }
 
+// The same, to write
+static bool write_some(fat_disk *disk, u64 block, u32 count, const void *from_data){
+	static u32 uid = 0;
+	static union {
+		vfs_disk_write write;
+		vfs_disk_read_reply reply;
+		char data[sizeof(vfs_disk_write) + VFS_DISK_READ_MAX];
+	} m;
+	const size_t length = (size_t)count * SECTOR;
+	m.write = (vfs_disk_write){
+		.header = { VFS_DISK_WRITE, sizeof(vfs_disk_write) - sizeof(vfs_packet) + length },
+		.localid = disk->localid,
+		.uid = ++uid,
+		.block = disk->first + block,
+		.count = count,
+	};
+	memcpy(m.write.data, from_data, length);
+	if(!ipc_reply(disk->driver, &m, sizeof(vfs_disk_write) + length, NULL, 0)){
+		return false;
+	}
+	u64 start, now;
+	get_time(&start);
+	do{
+		cap_id from = disk->driver;
+		size_t size = ipc_recv(&from, &m, sizeof(m), NULL, 0, true);
+		if(size == sizeof(m.reply) && m.reply.header.type == VFS_DISK_WRITE && m.reply.uid == uid){
+			return m.reply.count == count;
+		}
+		if(size == 0){
+			yield(); // (NPM's doesn't wait, and MM's doesn't if the driver's gone)
+		}
+		get_time(&now);
+	}while(now - start < WAIT);
+	return false;
+}
+
+bool sd_write(fat_disk *disk, u64 block, u32 count, const void *from){
+	const u32 max = VFS_DISK_READ_MAX / SECTOR;
+	for(u32 done = 0; done < count; done += max){
+		u32 some = (count - done < max) ? count - done : max;
+		if(!disk->writable || !write_some(disk, block + done, some, (const char *)from + (size_t)done * SECTOR)){
+			// (what's here might not be what's there now, so writing more could make it worse)
+			printf("FAT: couldn't write to the disk, so it's read-only from now on\n");
+			disk->writable = false;
+			return false;
+		}
+	}
+	return true;
+}
+
 bool sd_read(fat_disk *disk, u64 block, u32 count, void *to){
 	const u32 max = VFS_DISK_READ_MAX / SECTOR;
 	for(u32 done = 0; done < count; done += max){
@@ -107,13 +157,16 @@ void sd_add_disk(const fat_disk *from){
 		return;
 	}
 	*disk = *from;
+	disk->last_new = 1;
 	disk->fat = malloc((size_t)disk->fat_size * SECTOR);
+	disk->fat_changed = calloc(disk->fat_size, sizeof(bool));
 	disk->rootdir = malloc((size_t)disk->rootdir_size * SECTOR);
-	if(disk->fat == NULL || disk->rootdir == NULL
+	if(disk->fat == NULL || disk->fat_changed == NULL || disk->rootdir == NULL
 	   || !sd_read(disk, disk->fat_sect, disk->fat_size, disk->fat)
 	   || !sd_read(disk, disk->rootdir_sect, disk->rootdir_size, disk->rootdir)){
 		printf("FAT: can't use this disk\n");
 		free(disk->fat);
+		free(disk->fat_changed);
 		free(disk->rootdir);
 		free(disk);
 		return;

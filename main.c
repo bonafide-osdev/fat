@@ -5,7 +5,7 @@
 
 // A FAT12 (and FAT16) driver for bfos
 //
-// TODO: Fat 32 is currently unsupported, and so is writing.
+// TODO: Fat 32 is currently unsupported, and so are long names and making directories.
 //
 // By John Hawthorn
 
@@ -33,7 +33,7 @@ static void engine_connected(cap_id engine){
 	const vfs_fs_register vfr = {
 		.header = { VFS_FS_REGISTER, sizeof(vfr) - sizeof(vfs_packet) },
 		.read = true,
-		.write = false, // (not yet)
+		.write = true,
 		.disk = true,
 		.type = "FAT",
 	};
@@ -86,6 +86,7 @@ static void got_disk(const vfs_fs_is_disk *vfid, cap_id cap){
 			a->disk.driver = cap;
 			a->disk.localid = vfid->localid;
 			a->disk.first = vfid->start;
+			a->disk.writable = vfid->writable;
 			a->disk.id = vfid->id;
 			sd_add_disk(&a->disk);
 			free(a);
@@ -115,17 +116,16 @@ static void is_disk(const vfs_fs_is_disk *vfid, size_t size, cap_id cap){
 	}
 }
 
-// Files can't be written yet: say so, but only if we have it (or it's to be made here)
 static void write_file(const vfs_file_ask *ask){
 	vfs_file_answer a = {
 		.header = { VFS_FILE_WRITE, sizeof(a) - sizeof(vfs_packet) },
 		.uid = ask->uid,
-		.status = (ask->flags & VFS_FILE_CREATE) ? vfs_file_read_only : vfs_file_not_found,
+		.status = vfs_file_not_found,
 	};
 	fat_disk *disk = sd_find(ask->disk);
-	fat_dir file;
-	if(disk != NULL && memchr(ask->path, '\0', sizeof(ask->path)) != NULL && fat_find(disk, ask->path, &file)){
-		a.status = (ask->flags & VFS_FILE_NEW) ? vfs_file_exists : vfs_file_read_only;
+	if(disk != NULL && memchr(ask->path, '\0', sizeof(ask->path)) != NULL){
+		a.status = fat_write(disk, ask, &a.size);
+		a.count = (a.status == vfs_file_ok) ? ask->count : 0;
 	}
 	if(!ipc_reply(vfs, &a, sizeof(a), NULL, 0)){
 		printf("FAT: couldn't talk to VFS\n");
@@ -164,7 +164,8 @@ static void read_file(const vfs_file_ask *vfr){
 	r.reply = (vfs_file_answer){ .uid = vfr->uid, .status = vfs_file_not_found };
 	fat_disk *disk = sd_find(vfr->disk);
 	fat_dir file;
-	if(disk != NULL && memchr(vfr->path, '\0', sizeof(vfr->path)) != NULL && fat_find(disk, vfr->path, &file)){
+	fat_place place;
+	if(disk != NULL && memchr(vfr->path, '\0', sizeof(vfr->path)) != NULL && fat_find(disk, vfr->path, &file, &place)){
 		const u32 max = (vfr->count < VFS_FILE_READ_MAX) ? vfr->count : VFS_FILE_READ_MAX;
 		const u64 left = (vfr->offset < file.DIR_FileSize) ? file.DIR_FileSize - vfr->offset : 0;
 		const u32 count = (left < max) ? left : max;
@@ -203,7 +204,7 @@ int main(void){
 			is_disk(&p.is_disk, size, cap);
 		}else if(from.id == vfs.id && size == sizeof(p.file) && p.header.type == VFS_FILE_READ){
 			read_file(&p.file);
-		}else if(from.id == vfs.id && size >= sizeof(p.file) && p.header.type == VFS_FILE_WRITE){
+		}else if(from.id == vfs.id && size >= sizeof(p.file) && p.header.type == VFS_FILE_WRITE && size - sizeof(p.file) == p.file.count){
 			write_file(&p.file);
 		}else if(from.id == vfs.id && size == sizeof(p.file) && p.header.type == VFS_FILE_LIST){
 			list_files(&p.file);

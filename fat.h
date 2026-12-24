@@ -37,8 +37,10 @@ typedef struct {
 	char bs_fsType[8];
 } __attribute__((packed)) fat16_bpb_t;
 
+#define ATTR_READ_ONLY 0x01
 #define ATTR_VOLUME_ID 0x08 // (and what a long name is in has it too)
 #define ATTR_DIRECTORY 0x10
+#define ATTR_LONG_NAME 0x0F
 
 typedef struct {
 	u8 DIR_name[11];
@@ -66,14 +68,24 @@ typedef struct fat_disk_s {
 	u32 sectors_per_cluster;
 	u32 fat_sect; // the first FAT's first sector
 	u32 fat_size; // how many it has
+	u32 fat_count; // and how many copies there are
 	u32 rootdir_sect;
 	u32 rootdir_size; // in sectors
 	u32 first_data_sect;
 	u32 clusters; // how many. (The first is number 2)
 
 	u8 *fat; // the File Allocation Table
+	bool *fat_changed; // which of its sectors aren't on the disk yet
+	u32 last_new; // the last cluster that was given to a file
 	fat_dir *rootdir;
+	bool writable;
 } fat_disk;
+
+// Where a directory entry is: a sector, and which of those in it
+typedef struct {
+	u32 sector;
+	u32 index;
+} fat_place;
 
 // from detect.c
 bool fat_check(const void *sector, u64 blocks, fat_disk *disk); // is it one ? (and if so, fill in where everything is)
@@ -81,18 +93,28 @@ bool fat_check(const void *sector, u64 blocks, fat_disk *disk); // is it one ? (
 // from fat12.c
 void fat_name(const fat_dir *entry, char name[13]); // (as in "HELLO.TXT")
 // Read what's in the clusters that start with this one, from an offset. (It stops at the last one)
+bool fat_is_cluster(const fat_disk *disk, u32 cluster);
+u32 fat_next(const fat_disk *disk, u32 cluster); // which is after this one. (It isn't a cluster at the end)
+u32 fat_sector(const fat_disk *disk, u32 cluster); // its first
 size_t fat_read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size_t max);
 size_t fat_read(fat_disk *disk, const fat_dir *file, size_t offset, void *to, size_t max);
 
 // from file.c
-bool fat_find(fat_disk *disk, const char *path, fat_dir *found); // a file ("/dir/file.txt")
+bool fat_find(fat_disk *disk, const char *path, fat_dir *found, fat_place *place); // a file ("/dir/file.txt")
+// A directory: its first cluster (0: it's the root one). length is how much of the path it is
+bool fat_find_dir(fat_disk *disk, const char *path, size_t length, u32 *cluster);
 
 // Some of what's in a directory (skipping first of them), or just the file if it's one. Returns
 // how many, or -1: there isn't one
 int fat_list(fat_disk *disk, const char *path, size_t first, vfs_file_entry *to, size_t max);
 
+// from write.c
+// Do what VFS asks, for a program. Returns its status. size is how big the file is then
+vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size);
+
 // from sd.c
 bool sd_read(fat_disk *disk, u64 block, u32 count, void *to);
+bool sd_write(fat_disk *disk, u64 block, u32 count, const void *from);
 void sd_add_disk(const fat_disk *disk); // (it's copied)
 fat_disk *sd_find(u32 id); // (NULL: we don't have it)
 

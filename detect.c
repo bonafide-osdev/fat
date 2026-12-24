@@ -51,6 +51,7 @@ bool fat_check(const void *sector, u64 blocks, fat_disk *disk){
 	disk->sectors_per_cluster = bpb.bpb_sectorsPerCluster;
 	disk->fat_sect = bpb.bpb_reservedSectors;
 	disk->fat_size = bpb.bpb_FATSz16;
+	disk->fat_count = bpb.bpb_numfats;
 	disk->rootdir_sect = disk->fat_sect + bpb.bpb_numfats * disk->fat_size;
 	disk->rootdir_size = (bpb.bpb_roots * sizeof(fat_dir) + SECTOR - 1) / SECTOR;
 	disk->first_data_sect = disk->rootdir_sect + disk->rootdir_size;
@@ -60,6 +61,14 @@ bool fat_check(const void *sector, u64 blocks, fat_disk *disk){
 	}
 	disk->clusters = (total - disk->first_data_sect) / disk->sectors_per_cluster;
 	disk->type = (disk->clusters < 4085) ? 12 : 16; // (this is what decides it)
+	// (there could be more than its FAT has room for)
+	const u32 in_fat = (disk->type == 12) ? disk->fat_size * SECTOR * 2 / 3 : disk->fat_size * SECTOR / 2;
+	if(in_fat < 3){
+		return false;
+	}
+	if(disk->clusters > in_fat - 2){
+		disk->clusters = in_fat - 2;
+	}
 	printf("FAT: Found fat volume '%.11s' created by %.8s\n", bpb.bs_volumeName, bpb.bs_oemName);
 	printf("FAT: it's FAT%i, with %u clusters of %u sectors\n", disk->type, (unsigned)disk->clusters,
 		(unsigned)disk->sectors_per_cluster);
