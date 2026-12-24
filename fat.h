@@ -7,9 +7,7 @@
 #define fat_h
 
 #include "sys/types.h"
-#include "vfs/disk.h"
-#include "vfs/file.h"
-#include "vfs/fs.h"
+#include "vfs/driver.h"
 
 #define SECTOR 512 // (the only size we like, otherwise we get confused)
 
@@ -124,13 +122,8 @@ struct fat_piece {
 	u8 data[FAT_PIECE * SECTOR];
 };
 
-typedef struct fat_disk_s {
-	struct fat_disk_s *next;
-	u32 id; // VFS's for it
-	cap_id driver; // how to talk to the disk's driver
-	u32 localid; // its id for the disk
-	u64 first; // and its number for the first block (it could be a partition)
-
+typedef struct {
+	fs_disk *disk;
 	int type; // 12, 16 or 32
 	u32 sectors_per_cluster;
 	u32 fat_sect; // the first FAT's first sector
@@ -155,7 +148,6 @@ typedef struct fat_disk_s {
 		u32 index;
 		u32 cluster;
 	} place;
-	bool writable;
 	char label[12]; // ("": it doesn't have one)
 } fat_disk;
 
@@ -246,12 +238,5 @@ int fat_list(fat_disk *disk, const char *path, size_t first, vfs_file_entry *to,
 // from write.c
 // Do what VFS asks, for a program. Returns its status. size is how big the file is then
 vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size);
-
-// from sd.c
-bool sd_read(fat_disk *disk, u64 block, u32 count, void *to);
-bool sd_write(fat_disk *disk, u64 block, u32 count, const void *from);
-bool sd_sync(fat_disk *disk); // is all that's been written safe now ?
-void sd_add_disk(const fat_disk *disk); // (it's copied)
-fat_disk *sd_find(u32 id); // (NULL: we don't have it)
 
 #endif

@@ -78,13 +78,13 @@ static bool write_at(fat_disk *disk, u32 cluster, size_t offset, const char *fro
 			const size_t left = (length < size - offset) ? length : size - offset;
 			const u32 count = (from != NULL) ? left / SECTOR : 1;
 			done = (size_t)count * SECTOR;
-			if(!sd_write(disk, sector, count, (from != NULL) ? from : zeros)){
+			if(!fs_disk_write(disk->disk, sector, count, (from != NULL) ? from : zeros)){
 				return false;
 			}
 		}else{
 			char part[SECTOR];
 			done = (length < SECTOR - skip) ? length : SECTOR - skip;
-			if(!sd_read(disk, sector, 1, part)){
+			if(!fs_disk_read(disk->disk, sector, 1, part)){
 				return false;
 			}
 			if(from != NULL){
@@ -92,7 +92,7 @@ static bool write_at(fat_disk *disk, u32 cluster, size_t offset, const char *fro
 			}else{
 				memset(part + skip, 0, done);
 			}
-			if(!sd_write(disk, sector, 1, part)){
+			if(!fs_disk_write(disk->disk, sector, 1, part)){
 				return false;
 			}
 		}
@@ -393,7 +393,7 @@ static vfs_file_status make_directory(fat_disk *disk, const char *path){
 	entries[0].NTreserved = entries[1].NTreserved = 0;
 	fat_set_first(disk, &entries[1], new.file.directory);
 	return (write_at(disk, cluster, 0, NULL, (size_t)disk->sectors_per_cluster * SECTOR)
-		&& sd_write(disk, fat_sector(disk, cluster), 1, entries) && fat_save(disk)
+		&& fs_disk_write(disk->disk, fat_sector(disk, cluster), 1, entries) && fat_save(disk)
 		&& write_new(disk, &new)) ? vfs_file_ok : vfs_file_error;
 }
 
@@ -422,7 +422,7 @@ static vfs_file_status change_directory(fat_disk *disk, const vfs_file_ask *ask)
 		if(!(ask->flags & VFS_FILE_CREATE) || (ask->flags & VFS_FILE_DELETE)){
 			return vfs_file_not_found;
 		}
-		return disk->writable ? make_directory(disk, path) : vfs_file_read_only;
+		return disk->disk->writable ? make_directory(disk, path) : vfs_file_read_only;
 	}
 	if(!(ask->flags & VFS_FILE_DELETE)){
 		return vfs_file_exists;
@@ -436,7 +436,7 @@ static vfs_file_status change_directory(fat_disk *disk, const vfs_file_ask *ask)
 	if(dir.entry.DIR_name[0] == '.'){
 		return vfs_file_bad_name; // (that's not its real entry)
 	}
-	if(!disk->writable || (dir.entry.DIR_attr & ATTR_READ_ONLY)){
+	if(!disk->disk->writable || (dir.entry.DIR_attr & ATTR_READ_ONLY)){
 		return vfs_file_read_only;
 	}
 	const vfs_file_status status = is_empty(disk, fat_first(disk, &dir.entry));
@@ -456,7 +456,7 @@ static vfs_file_status change_file(fat_disk *disk, const vfs_file_ask *ask, u64 
 	if(!is_new && (ask->flags & VFS_FILE_NEW)){
 		return vfs_file_exists;
 	}
-	if(!disk->writable || (!is_new && (old.entry.DIR_attr & ATTR_READ_ONLY))){
+	if(!disk->disk->writable || (!is_new && (old.entry.DIR_attr & ATTR_READ_ONLY))){
 		return vfs_file_read_only;
 	}
 	if(ask->flags & VFS_FILE_DELETE){

@@ -25,7 +25,7 @@ static u32 entry_at(const fat_disk *disk, u32 cluster){
 
 static bool save_sector(fat_disk *disk, struct fat_piece *piece, u32 i){
 	for(u32 copy = 0; (piece->changed & (1u << i)) && copy < disk->fat_count; copy++){
-		if(!sd_write(disk, disk->fat_sect + copy * disk->fat_size + piece->first + i, 1, &piece->data[i * SECTOR])){
+		if(!fs_disk_write(disk->disk, disk->fat_sect + copy * disk->fat_size + piece->first + i, 1, &piece->data[i * SECTOR])){
 			return false;
 		}
 	}
@@ -65,12 +65,12 @@ static bool save_table(fat_disk *disk){
 static void save_info(fat_disk *disk){
 	fat_info info;
 	disk->info_changed = false;
-	if(disk->info_sect == 0 || !sd_read(disk, disk->info_sect, 1, &info)){
+	if(disk->info_sect == 0 || !fs_disk_read(disk->disk, disk->info_sect, 1, &info)){
 		return; // (it's only to save others some time)
 	}
 	info.free_count = disk->free_count;
 	info.next_free = disk->last_new;
-	sd_write(disk, disk->info_sect, 1, &info);
+	fs_disk_write(disk->disk, disk->info_sect, 1, &info);
 }
 
 bool fat_save(fat_disk *disk){
@@ -80,7 +80,7 @@ bool fat_save(fat_disk *disk){
 	if(disk->info_changed){
 		save_info(disk);
 	}
-	return disk->writable;
+	return disk->disk->writable;
 }
 
 void fat_forget(fat_disk *disk){
@@ -124,7 +124,7 @@ static struct fat_piece *get_piece(fat_disk *disk, u32 sector){
 	}
 	const u32 left = disk->fat_size - first;
 	old->used = false;
-	if(!sd_read(disk, disk->fat_sect + first, (left < FAT_PIECE) ? left : FAT_PIECE, old->data)){
+	if(!fs_disk_read(disk->disk, disk->fat_sect + first, (left < FAT_PIECE) ? left : FAT_PIECE, old->data)){
 		disk->failed = true;
 		return NULL;
 	}
@@ -248,7 +248,7 @@ bool fat_start(fat_disk *disk){
 	if(disk->info_sect == 0){
 		return true;
 	}
-	if(!sd_read(disk, disk->info_sect, 1, &info)){
+	if(!fs_disk_read(disk->disk, disk->info_sect, 1, &info)){
 		fat_stop(disk);
 		return false;
 	}

@@ -50,7 +50,7 @@ static size_t read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size
 			if(count > per_cluster - sector){
 				count = per_cluster - sector;
 			}
-			if(!sd_read(disk, first, count, (char *)to + done)){
+			if(!fs_disk_read(disk->disk, first, count, (char *)to + done)){
 				break;
 			}
 			done += (size_t)count * SECTOR;
@@ -58,7 +58,7 @@ static size_t read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size
 			continue;
 		}
 		char part[SECTOR];
-		if(!sd_read(disk, first, 1, part)){
+		if(!fs_disk_read(disk->disk, first, 1, part)){
 			break;
 		}
 		const size_t length = (max - done < SECTOR - skip) ? max - done : SECTOR - skip;

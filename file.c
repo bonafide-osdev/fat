@@ -41,7 +41,7 @@ const fat_dir *fat_dir_read(fat_disk *disk, u32 sector){
 	pieces[i].disk = NULL;
 	pieces[i].first = sector;
 	pieces[i].count = (left < PIECE) ? left : PIECE;
-	if(!sd_read(disk, sector, pieces[i].count, pieces[i].entries)){
+	if(!fs_disk_read(disk->disk, sector, pieces[i].count, pieces[i].entries)){
 		return NULL;
 	}
 	pieces[i].disk = disk;
@@ -49,7 +49,7 @@ const fat_dir *fat_dir_read(fat_disk *disk, u32 sector){
 }
 
 bool fat_dir_write(fat_disk *disk, u32 sector, const fat_dir entries[PER_SECTOR]){
-	if(!sd_write(disk, sector, 1, entries)){
+	if(!fs_disk_write(disk->disk, sector, 1, entries)){
 		fat_dir_forget();
 		return false;
 	}
