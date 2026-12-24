@@ -70,6 +70,11 @@ bool fat_check(const void *sector, u64 blocks, fat_disk *disk){
 		disk->clusters = in_fat - 2;
 	}
 	printf("FAT: Found fat volume '%.11s' created by %.8s\n", bpb.bs_volumeName, bpb.bs_oemName);
+	disk->label[0] = '\0';
+	if(bpb.bs_bootsig == 0x29 && memcmp(bpb.bs_volumeName, "NO NAME    ", 11) != 0){
+		memcpy(disk->label, bpb.bs_volumeName, 11);
+		disk->label[11] = '\0';
+	}
 	printf("FAT: it's FAT%i, with %u clusters of %u sectors\n", disk->type, (unsigned)disk->clusters,
 		(unsigned)disk->sectors_per_cluster);
 	return true;

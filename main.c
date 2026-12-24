@@ -42,8 +42,8 @@ static void engine_connected(cap_id engine){
 	}
 }
 
-// Say something about this disk. (start and count are only for a request)
-static void answer(const vfs_fs_is_disk *about, vfs_fs_is_disk_state state, u64 start, u32 count){
+// Say something about this disk. (start and count are only for a request, and label for a yes)
+static void answer(const vfs_fs_is_disk *about, vfs_fs_is_disk_state state, u64 start, u32 count, const char *label){
 	vfs_fs_is_disk vfid = {
 		.header = { VFS_FS_IS_DISK, sizeof(vfid) - sizeof(vfs_packet) },
 		.state = state,
@@ -51,6 +51,7 @@ static void answer(const vfs_fs_is_disk *about, vfs_fs_is_disk_state state, u64 
 		.start = start,
 		.count = count,
 	};
+	strncpy(vfid.label, label, sizeof(vfid.label) - 1);
 	if(!ipc_reply(vfs, &vfid, sizeof(vfid), NULL, 0)){
 		printf("FAT: couldn't talk to VFS\n");
 	}
@@ -69,13 +70,13 @@ static void check_disk(const vfs_fs_is_disk *vfid){
 	struct accepted *a = malloc(sizeof(struct accepted));
 	if(a == NULL || !fat_check(vfid->data, vfid->blocks, &a->disk)){
 		free(a);
-		answer(vfid, vfs_fs_is_disk_reject, 0, 0);
+		answer(vfid, vfs_fs_is_disk_reject, 0, 0, "");
 		return;
 	}
 	a->id = vfid->id;
 	a->next = accepted;
 	accepted = a;
-	answer(vfid, vfs_fs_is_disk_accept, 0, 0);
+	answer(vfid, vfs_fs_is_disk_accept, 0, 0, a->disk.label);
 }
 
 static void got_disk(const vfs_fs_is_disk *vfid, cap_id cap){
@@ -99,15 +100,15 @@ static void got_disk(const vfs_fs_is_disk *vfid, cap_id cap){
 static void is_disk(const vfs_fs_is_disk *vfid, size_t size, cap_id cap){
 	if(vfid->state == vfs_fs_is_disk_inform){
 		if(vfid->block_size == SECTOR){
-			answer(vfid, vfs_fs_is_disk_req, 0, 1);
+			answer(vfid, vfs_fs_is_disk_req, 0, 1, "");
 		}else{
-			answer(vfid, vfs_fs_is_disk_reject, 0, 0);
+			answer(vfid, vfs_fs_is_disk_reject, 0, 0, "");
 		}
 	}else if(vfid->state == vfs_fs_is_disk_data){
 		if(vfid->count == 1 && vfid->start == 0 && size == sizeof(*vfid) + SECTOR){
 			check_disk(vfid);
 		}else{
-			answer(vfid, vfs_fs_is_disk_reject, 0, 0);
+			answer(vfid, vfs_fs_is_disk_reject, 0, 0, "");
 		}
 	}else if(vfid->state == vfs_fs_is_disk_accept && cap.id != 0){
 		got_disk(vfid, cap);

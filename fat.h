@@ -79,6 +79,7 @@ typedef struct fat_disk_s {
 	u32 last_new; // the last cluster that was given to a file
 	fat_dir *rootdir;
 	bool writable;
+	char label[12]; // ("": it doesn't have one)
 } fat_disk;
 
 // Where a directory entry is: a sector, and which of those in it
