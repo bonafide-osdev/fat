@@ -84,6 +84,7 @@ static void got_disk(const vfs_fs_is_disk *vfid, cap_id cap){
 			*p = a->next;
 			a->disk.driver = cap;
 			a->disk.localid = vfid->localid;
+			a->disk.first = vfid->start;
 			a->disk.id = vfid->id;
 			sd_add_disk(&a->disk);
 			free(a);

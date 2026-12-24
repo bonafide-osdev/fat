@@ -23,7 +23,7 @@ static bool read_some(fat_disk *disk, u64 block, u32 count, void *to){
 		.header = { VFS_DISK_READ, sizeof(vdr) - sizeof(vfs_packet) },
 		.localid = disk->localid,
 		.uid = ++uid,
-		.block = block,
+		.block = disk->first + block,
 		.count = count,
 	};
 	if(!ipc_reply(disk->driver, (void *)&vdr, sizeof(vdr), NULL, 0)){

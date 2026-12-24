@@ -60,6 +60,7 @@ typedef struct fat_disk_s {
 	u32 id; // VFS's for it
 	cap_id driver; // how to talk to the disk's driver
 	u32 localid; // its id for the disk
+	u64 first; // and its number for the first block (it could be a partition)
 
 	int type; // 12 or 16
 	u32 sectors_per_cluster;
