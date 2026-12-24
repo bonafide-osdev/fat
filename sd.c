@@ -85,9 +85,19 @@ static void show_disk(fat_disk *disk){
 	}
 	if(first != NULL){
 		char text[128];
-		size_t length = fat_read(disk, first, text, sizeof(text));
+		size_t length = fat_read(disk, first, 0, text, sizeof(text));
 		printf("FAT: the first file starts with: %.*s\n", (int)length, text);
 	}
+}
+
+static fat_disk *disks = NULL;
+
+fat_disk *sd_find(u32 id){
+	fat_disk *disk = disks; // (the newest is first)
+	while(disk != NULL && disk->id != id){
+		disk = disk->next;
+	}
+	return disk;
 }
 
 void sd_add_disk(const fat_disk *from){
@@ -109,5 +119,6 @@ void sd_add_disk(const fat_disk *from){
 		return;
 	}
 	show_disk(disk);
-	// (Nothing can ask for its files yet, so nothing needs to find it again)
+	disk->next = disks;
+	disks = disk;
 }

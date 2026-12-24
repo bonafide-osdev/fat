@@ -38,22 +38,48 @@ static u32 next_cluster(const fat_disk *disk, u32 cluster){
 	return (cluster & 1) ? entry >> 4 : entry & 0xFFF; // (each is a byte and a half)
 }
 
-size_t fat_read(fat_disk *disk, const fat_dir *file, void *to, size_t max){
-	size_t size = (file->DIR_FileSize < max) ? file->DIR_FileSize : max;
+size_t fat_read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size_t max){
+	const u32 per_cluster = disk->sectors_per_cluster;
 	size_t done = 0;
-	u32 cluster = file->DIR_FstClusLO;
-	while(done < size && is_cluster(disk, cluster)){
-		u32 first = disk->first_data_sect + (cluster - 2) * disk->sectors_per_cluster;
-		for(u32 i = 0; i < disk->sectors_per_cluster && done < size; i++){
-			char sector[SECTOR];
-			if(!sd_read(disk, first + i, 1, sector)){
-				return done;
-			}
-			size_t length = (size - done < SECTOR) ? size - done : SECTOR;
-			memcpy((char *)to + done, sector, length);
-			done += length;
+	u32 sector = offset / SECTOR; // (in this cluster, or after it)
+	size_t skip = offset % SECTOR;
+	while(done < max && is_cluster(disk, cluster)){
+		if(sector >= per_cluster){
+			sector -= per_cluster;
+			cluster = next_cluster(disk, cluster);
+			continue;
 		}
-		cluster = next_cluster(disk, cluster);
+		const u32 first = disk->first_data_sect + (cluster - 2) * per_cluster + sector;
+		if(skip == 0 && max - done >= SECTOR){
+			// As many whole ones as there are
+			u32 count = (max - done) / SECTOR;
+			if(count > per_cluster - sector){
+				count = per_cluster - sector;
+			}
+			if(!sd_read(disk, first, count, (char *)to + done)){
+				break;
+			}
+			done += (size_t)count * SECTOR;
+			sector += count;
+			continue;
+		}
+		char part[SECTOR];
+		if(!sd_read(disk, first, 1, part)){
+			break;
+		}
+		const size_t length = (max - done < SECTOR - skip) ? max - done : SECTOR - skip;
+		memcpy((char *)to + done, part + skip, length);
+		done += length;
+		skip = 0;
+		sector++;
 	}
 	return done;
+}
+
+size_t fat_read(fat_disk *disk, const fat_dir *file, size_t offset, void *to, size_t max){
+	if(offset >= file->DIR_FileSize){
+		return 0;
+	}
+	const size_t left = file->DIR_FileSize - offset;
+	return fat_read_at(disk, file->DIR_FstClusLO, offset, to, (left < max) ? left : max);
 }

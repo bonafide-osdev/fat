@@ -12,6 +12,7 @@
 #include "sys/os.h"
 #include "stdio.h"
 #include "stdlib.h"
+#include "string.h"
 #include "devmgr/devmgr.h"
 
 #include "fat.h"
@@ -21,6 +22,7 @@ union packet {
 	devmgr_packet header; // (VFS's is the same)
 	devmgr_driver_engine_connect engine;
 	vfs_fs_is_disk is_disk;
+	vfs_file_read file;
 	char data[sizeof(vfs_fs_is_disk) + VFS_DISK_READ_MAX];
 };
 
@@ -82,6 +84,7 @@ static void got_disk(const vfs_fs_is_disk *vfid, cap_id cap){
 			*p = a->next;
 			a->disk.driver = cap;
 			a->disk.localid = vfid->localid;
+			a->disk.id = vfid->id;
 			sd_add_disk(&a->disk);
 			free(a);
 			return;
@@ -110,6 +113,33 @@ static void is_disk(const vfs_fs_is_disk *vfid, size_t size, cap_id cap){
 	}
 }
 
+// VFS wants some of a file, for a program
+static void read_file(const vfs_file_read *vfr){
+	static union {
+		vfs_file_read_reply reply;
+		char data[sizeof(vfs_file_read_reply) + VFS_FILE_READ_MAX];
+	} r;
+	r.reply = (vfs_file_read_reply){ .uid = vfr->uid, .status = vfs_file_not_found };
+	fat_disk *disk = sd_find(vfr->disk);
+	fat_dir file;
+	if(disk != NULL && memchr(vfr->path, '\0', sizeof(vfr->path)) != NULL && fat_find(disk, vfr->path, &file)){
+		const u32 max = (vfr->count < VFS_FILE_READ_MAX) ? vfr->count : VFS_FILE_READ_MAX;
+		const u64 left = (vfr->offset < file.DIR_FileSize) ? file.DIR_FileSize - vfr->offset : 0;
+		const u32 count = (left < max) ? left : max;
+		r.reply.size = file.DIR_FileSize;
+		if(count == 0 || fat_read(disk, &file, vfr->offset, r.reply.data, count) == count){
+			r.reply.status = vfs_file_ok;
+			r.reply.count = count;
+		}else{
+			r.reply.status = vfs_file_error;
+		}
+	}
+	r.reply.header = (vfs_packet){ VFS_FILE_READ, sizeof(r.reply) - sizeof(vfs_packet) + r.reply.count };
+	if(!ipc_reply(vfs, &r, sizeof(r.reply) + r.reply.count, NULL, 0)){
+		printf("FAT: couldn't talk to VFS\n");
+	}
+}
+
 int main(void){
 	if(!devmgr_driv_init("FAT", "FS", "DISK")){
 		printf("FAT: FAILED TO INIT DevMgr\n");
@@ -129,6 +159,8 @@ int main(void){
 			engine_connected(p.engine.cap);
 		}else if(from.id == vfs.id && size >= sizeof(p.is_disk) && p.header.type == VFS_FS_IS_DISK){
 			is_disk(&p.is_disk, size, cap);
+		}else if(from.id == vfs.id && size == sizeof(p.file) && p.header.type == VFS_FILE_READ){
+			read_file(&p.file);
 		}else{
 			printf("FAT: not sure what to do with 0x%x (%u bytes)\n", (unsigned)p.header.type, (unsigned)size);
 		}

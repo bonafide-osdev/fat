@@ -1,5 +1,5 @@
 MODULE_NAME = fat
-C_CODE = main.c detect.c fat12.c sd.c
+C_CODE = main.c detect.c fat12.c file.c sd.c
 ASM_CODE =
 CLEAN =
 ALL_TARGETS =

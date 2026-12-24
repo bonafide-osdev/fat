@@ -8,6 +8,7 @@
 
 #include "sys/types.h"
 #include "vfs/disk.h"
+#include "vfs/file.h"
 #include "vfs/fs.h"
 
 #define SECTOR 512 // (the only size we like, otherwise we get confused)
@@ -54,7 +55,9 @@ typedef struct {
 	u32 DIR_FileSize;
 } __attribute__((packed)) fat_dir;
 
-typedef struct {
+typedef struct fat_disk_s {
+	struct fat_disk_s *next;
+	u32 id; // VFS's for it
 	cap_id driver; // how to talk to the disk's driver
 	u32 localid; // its id for the disk
 
@@ -76,10 +79,16 @@ bool fat_check(const void *sector, u64 blocks, fat_disk *disk); // is it one ? (
 
 // from fat12.c
 void fat_name(const fat_dir *entry, char name[13]); // (as in "HELLO.TXT")
-size_t fat_read(fat_disk *disk, const fat_dir *file, void *to, size_t max); // from the start of it
+// Read what's in the clusters that start with this one, from an offset. (It stops at the last one)
+size_t fat_read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size_t max);
+size_t fat_read(fat_disk *disk, const fat_dir *file, size_t offset, void *to, size_t max);
+
+// from file.c
+bool fat_find(fat_disk *disk, const char *path, fat_dir *found); // a file ("/dir/file.txt")
 
 // from sd.c
 bool sd_read(fat_disk *disk, u64 block, u32 count, void *to);
 void sd_add_disk(const fat_disk *disk); // (it's copied)
+fat_disk *sd_find(u32 id); // (NULL: we don't have it)
 
 #endif
