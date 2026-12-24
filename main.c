@@ -132,6 +132,18 @@ static void write_file(const vfs_file_ask *ask){
 	}
 }
 
+static void sync_disk(const vfs_file_ask *ask){
+	fat_disk *disk = sd_find(ask->disk);
+	const vfs_file_answer a = {
+		.header = { VFS_FILE_SYNC, sizeof(a) - sizeof(vfs_packet) },
+		.uid = ask->uid,
+		.status = (disk != NULL && sd_sync(disk)) ? vfs_file_ok : vfs_file_error,
+	};
+	if(!ipc_reply(vfs, (void *)&a, sizeof(a), NULL, 0)){
+		printf("FAT: couldn't talk to VFS\n");
+	}
+}
+
 static void list_files(const vfs_file_ask *ask){
 	static union {
 		vfs_file_answer answer;
@@ -208,6 +220,8 @@ int main(void){
 			write_file(&p.file);
 		}else if(from.id == vfs.id && size == sizeof(p.file) && p.header.type == VFS_FILE_LIST){
 			list_files(&p.file);
+		}else if(from.id == vfs.id && size == sizeof(p.file) && p.header.type == VFS_FILE_SYNC){
+			sync_disk(&p.file);
 		}else{
 			printf("FAT: not sure what to do with 0x%x (%u bytes)\n", (unsigned)p.header.type, (unsigned)size);
 		}

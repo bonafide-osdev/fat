@@ -49,40 +49,54 @@ static bool read_some(fat_disk *disk, u64 block, u32 count, void *to){
 	return false;
 }
 
-// The same, to write
-static bool write_some(fat_disk *disk, u64 block, u32 count, const void *from_data){
-	static u32 uid = 0;
-	static union {
-		vfs_disk_write write;
-		vfs_disk_read_reply reply;
-		char data[sizeof(vfs_disk_write) + VFS_DISK_READ_MAX];
-	} m;
-	const size_t length = (size_t)count * SECTOR;
-	m.write = (vfs_disk_write){
-		.header = { VFS_DISK_WRITE, sizeof(vfs_disk_write) - sizeof(vfs_packet) + length },
-		.localid = disk->localid,
-		.uid = ++uid,
-		.block = disk->first + block,
-		.count = count,
-	};
-	memcpy(m.write.data, from_data, length);
-	if(!ipc_reply(disk->driver, &m, sizeof(vfs_disk_write) + length, NULL, 0)){
+// Send the driver something to do that's this type, and wait for it to say how much it's done
+static bool ask_driver(fat_disk *disk, const void *ask, size_t size, u32 type, u32 uid, u32 count){
+	vfs_disk_read_reply reply;
+	if(!ipc_reply(disk->driver, (void *)ask, size, NULL, 0)){
 		return false;
 	}
 	u64 start, now;
 	get_time(&start);
 	do{
 		cap_id from = disk->driver;
-		size_t size = ipc_recv(&from, &m, sizeof(m), NULL, 0, true);
-		if(size == sizeof(m.reply) && m.reply.header.type == VFS_DISK_WRITE && m.reply.uid == uid){
-			return m.reply.count == count;
+		const size_t got = ipc_recv(&from, &reply, sizeof(reply), NULL, 0, true);
+		if(got == sizeof(reply) && reply.header.type == type && reply.uid == uid){
+			return reply.count == count;
 		}
-		if(size == 0){
+		if(got == 0){
 			yield(); // (NPM's doesn't wait, and MM's doesn't if the driver's gone)
 		}
 		get_time(&now);
 	}while(now - start < WAIT);
 	return false;
+}
+
+static u32 last_uid = 0;
+
+static bool write_some(fat_disk *disk, u64 block, u32 count, const void *from){
+	static union {
+		vfs_disk_write write;
+		char data[sizeof(vfs_disk_write) + VFS_DISK_READ_MAX];
+	} m;
+	const size_t length = (size_t)count * SECTOR;
+	m.write = (vfs_disk_write){
+		.header = { VFS_DISK_WRITE, sizeof(vfs_disk_write) - sizeof(vfs_packet) + length },
+		.localid = disk->localid,
+		.uid = ++last_uid,
+		.block = disk->first + block,
+		.count = count,
+	};
+	memcpy(m.write.data, from, length);
+	return ask_driver(disk, &m, sizeof(vfs_disk_write) + length, VFS_DISK_WRITE, last_uid, count);
+}
+
+bool sd_sync(fat_disk *disk){
+	const vfs_disk_sync vds = {
+		.header = { VFS_DISK_SYNC, sizeof(vds) - sizeof(vfs_packet) },
+		.localid = disk->localid,
+		.uid = ++last_uid,
+	};
+	return ask_driver(disk, &vds, sizeof(vds), VFS_DISK_SYNC, last_uid, 1);
 }
 
 bool sd_write(fat_disk *disk, u64 block, u32 count, const void *from){

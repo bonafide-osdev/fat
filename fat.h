@@ -115,6 +115,7 @@ vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size);
 // from sd.c
 bool sd_read(fat_disk *disk, u64 block, u32 count, void *to);
 bool sd_write(fat_disk *disk, u64 block, u32 count, const void *from);
+bool sd_sync(fat_disk *disk); // is all that's been written safe now ?
 void sd_add_disk(const fat_disk *disk); // (it's copied)
 fat_disk *sd_find(u32 id); // (NULL: we don't have it)
 
