@@ -35,6 +35,7 @@ static void engine_connected(cap_id engine){
 		.read = true,
 		.write = false, // (not yet)
 		.disk = true,
+		.type = "FAT",
 	};
 	if(!ipc_reply(vfs, (void *)&vfr, sizeof(vfr), NULL, 0)){
 		printf("FAT: couldn't talk to VFS\n");
@@ -131,6 +132,29 @@ static void write_file(const vfs_file_ask *ask){
 	}
 }
 
+static void list_files(const vfs_file_ask *ask){
+	static union {
+		vfs_file_answer answer;
+		char data[sizeof(vfs_file_answer) + VFS_FILE_READ_MAX];
+	} r;
+	const u32 max = (ask->count < VFS_FILE_READ_MAX) ? ask->count : VFS_FILE_READ_MAX;
+	fat_disk *disk = sd_find(ask->disk);
+	int count = -1;
+	if(disk != NULL && memchr(ask->path, '\0', sizeof(ask->path)) != NULL){
+		count = fat_list(disk, ask->path, ask->offset, (vfs_file_entry *)r.answer.data, max / sizeof(vfs_file_entry));
+	}
+	const size_t length = (count > 0) ? count * sizeof(vfs_file_entry) : 0;
+	r.answer = (vfs_file_answer){
+		.header = { VFS_FILE_LIST, sizeof(vfs_file_answer) - sizeof(vfs_packet) + length },
+		.uid = ask->uid,
+		.status = (count >= 0) ? vfs_file_ok : vfs_file_not_found,
+		.count = length,
+	};
+	if(!ipc_reply(vfs, &r, sizeof(vfs_file_answer) + length, NULL, 0)){
+		printf("FAT: couldn't talk to VFS\n");
+	}
+}
+
 // VFS wants some of a file, for a program
 static void read_file(const vfs_file_ask *vfr){
 	static union {
@@ -181,6 +205,8 @@ int main(void){
 			read_file(&p.file);
 		}else if(from.id == vfs.id && size >= sizeof(p.file) && p.header.type == VFS_FILE_WRITE){
 			write_file(&p.file);
+		}else if(from.id == vfs.id && size == sizeof(p.file) && p.header.type == VFS_FILE_LIST){
+			list_files(&p.file);
 		}else{
 			printf("FAT: not sure what to do with 0x%x (%u bytes)\n", (unsigned)p.header.type, (unsigned)size);
 		}

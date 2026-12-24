@@ -87,6 +87,10 @@ size_t fat_read(fat_disk *disk, const fat_dir *file, size_t offset, void *to, si
 // from file.c
 bool fat_find(fat_disk *disk, const char *path, fat_dir *found); // a file ("/dir/file.txt")
 
+// Some of what's in a directory (skipping first of them), or just the file if it's one. Returns
+// how many, or -1: there isn't one
+int fat_list(fat_disk *disk, const char *path, size_t first, vfs_file_entry *to, size_t max);
+
 // from sd.c
 bool sd_read(fat_disk *disk, u64 block, u32 count, void *to);
 void sd_add_disk(const fat_disk *disk); // (it's copied)

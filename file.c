@@ -47,27 +47,94 @@ static bool find_in_dir(fat_disk *disk, const fat_dir *dir, const char *name, si
 	return ok;
 }
 
-bool fat_find(fat_disk *disk, const char *path, fat_dir *found){
-	bool in_root = true;
+// Find a file, or a directory. in_root: it's the root one (so found isn't anything)
+static bool find_any(fat_disk *disk, const char *path, fat_dir *found, bool *in_root){
+	*in_root = true;
 	while(1){
 		path += strspn(path, "/");
 		const size_t length = strcspn(path, "/");
 		if(length == 0){
-			return false; // (it's a directory)
+			return true;
 		}
 		fat_dir dir;
-		if(!in_root){
+		if(!*in_root){
 			dir = *found;
 		}
-		if(!(in_root ? find_in(disk->rootdir, disk->rootdir_size * (SECTOR / sizeof(fat_dir)), path, length, found)
-		             : find_in_dir(disk, &dir, path, length, found))){
+		if(!(*in_root ? find_in(disk->rootdir, disk->rootdir_size * (SECTOR / sizeof(fat_dir)), path, length, found)
+		              : find_in_dir(disk, &dir, path, length, found))){
 			return false;
 		}
 		path += length;
 		if(!(found->DIR_attr & ATTR_DIRECTORY)){
+			*in_root = false;
 			return *path == '\0';
 		}
 		// (".." of one that's in the root is cluster 0)
-		in_root = (found->DIR_FstClusLO == 0);
+		*in_root = (found->DIR_FstClusLO == 0);
 	}
+}
+
+bool fat_find(fat_disk *disk, const char *path, fat_dir *found){
+	bool in_root;
+	return find_any(disk, path, found, &in_root) && !in_root && !(found->DIR_attr & ATTR_DIRECTORY);
+}
+
+static vfs_file_entry about(const fat_dir *entry){
+	vfs_file_entry e = {
+		.size = entry->DIR_FileSize,
+		.directory = (entry->DIR_attr & ATTR_DIRECTORY) != 0,
+	};
+	char name[13];
+	fat_name(entry, name);
+	strcpy(e.name, name);
+	return e;
+}
+
+// Which entries to give, and how many there have been
+struct list {
+	vfs_file_entry *to;
+	size_t skip, max, count;
+};
+
+// false: that's all of them, or as many as there's room for
+static bool list_some(struct list *list, const fat_dir *entries, size_t count){
+	for(size_t i = 0; i < count; i++){
+		const fat_dir *entry = &entries[i];
+		if(entry->DIR_name[0] == 0 || list->count == list->max){
+			return false;
+		}
+		if(entry->DIR_name[0] == 0xE5 || (entry->DIR_attr & ATTR_VOLUME_ID) || entry->DIR_name[0] == '.'){
+			continue; // (it's been deleted, isn't a file, or is "." or "..")
+		}
+		if(list->skip > 0){
+			list->skip--;
+			continue;
+		}
+		list->to[list->count++] = about(entry);
+	}
+	return true;
+}
+
+int fat_list(fat_disk *disk, const char *path, size_t first, vfs_file_entry *to, size_t max){
+	struct list list = { .to = to, .skip = first, .max = max };
+	fat_dir dir;
+	bool in_root;
+	if(!find_any(disk, path, &dir, &in_root)){
+		return -1;
+	}
+	if(in_root){
+		list_some(&list, disk->rootdir, disk->rootdir_size * (SECTOR / sizeof(fat_dir)));
+	}else if(!(dir.DIR_attr & ATTR_DIRECTORY)){
+		list_some(&list, &dir, 1);
+	}else{
+		const size_t cluster = (size_t)disk->sectors_per_cluster * SECTOR;
+		fat_dir *entries = malloc(cluster);
+		bool more = (entries != NULL);
+		for(size_t at = 0; more && at < DIR_MAX; at += cluster){
+			more = fat_read_at(disk, dir.DIR_FstClusLO, at, entries, cluster) == cluster
+				&& list_some(&list, entries, cluster / sizeof(fat_dir));
+		}
+		free(entries);
+	}
+	return list.count;
 }
