@@ -3,71 +3,215 @@
 // is copyright 2008 John Hawthorn and ScottNZ LTD, ALL RIGHTS RESERVED
 // this code is covered by the BGL (BFOS Global License)
 
-#include "ctype.h"
+// Directories, and finding what's in them
+
 #include "stdlib.h"
 #include "string.h"
 
 #include "fat.h"
 
-#define PER_SECTOR (SECTOR / sizeof(fat_dir))
-#define DIR_MAX (1024 * 1024) // (in bytes. They can have 65536 entries, which is twice this, but don't)
+#define DIR_MAX 65536 // (how many entries a directory can have)
 
-// Is this what a directory entry is called ? (FAT's names are all in capitals)
-static bool is_name(const fat_dir *entry, const char *name, size_t length){
-	char ours[13];
-	fat_name(entry, ours);
-	for(size_t i = 0; i < length; i++){
-		if(ours[i] == '\0' || toupper((unsigned char)name[i]) != ours[i]){
-			return false;
+// The parts of directories that were used last, as they're often used again
+#define PIECE 8 // (in sectors)
+#define PIECES 4
+static struct {
+	const fat_disk *disk; // (NULL: there's nothing here)
+	u32 first;
+	u32 count;
+	fat_dir entries[PIECE * PER_SECTOR];
+} pieces[PIECES];
+
+const fat_dir *fat_dir_read(fat_disk *disk, u32 sector){
+	static size_t next = 0;
+	for(size_t i = 0; i < PIECES; i++){
+		if(pieces[i].disk == disk && sector >= pieces[i].first && sector < pieces[i].first + pieces[i].count){
+			return &pieces[i].entries[(sector - pieces[i].first) * PER_SECTOR];
 		}
 	}
-	return ours[length] == '\0';
+	// (as much as there is of the cluster, or the root directory)
+	u32 left;
+	if(sector < disk->first_data_sect){
+		left = disk->first_data_sect - sector;
+	}else{
+		left = disk->sectors_per_cluster - (sector - disk->first_data_sect) % disk->sectors_per_cluster;
+	}
+	const size_t i = next;
+	next = (next + 1) % PIECES;
+	pieces[i].disk = NULL;
+	pieces[i].first = sector;
+	pieces[i].count = (left < PIECE) ? left : PIECE;
+	if(!sd_read(disk, sector, pieces[i].count, pieces[i].entries)){
+		return NULL;
+	}
+	pieces[i].disk = disk;
+	return pieces[i].entries;
 }
 
-// (index: which one it is)
-static bool find_in(const fat_dir *entries, size_t count, const char *name, size_t length, fat_dir *found, size_t *index){
-	for(size_t i = 0; i < count && entries[i].DIR_name[0] != 0; i++){
-		if(entries[i].DIR_name[0] != 0xE5 && !(entries[i].DIR_attr & ATTR_VOLUME_ID) && is_name(&entries[i], name, length)){
-			*found = entries[i];
-			*index = i;
+bool fat_dir_write(fat_disk *disk, u32 sector, const fat_dir entries[PER_SECTOR]){
+	if(!sd_write(disk, sector, 1, entries)){
+		fat_dir_forget();
+		return false;
+	}
+	for(size_t i = 0; i < PIECES; i++){
+		if(pieces[i].disk == disk && sector >= pieces[i].first && sector < pieces[i].first + pieces[i].count){
+			memcpy(&pieces[i].entries[(sector - pieces[i].first) * PER_SECTOR], entries, SECTOR);
+		}
+	}
+	return true;
+}
+
+void fat_dir_forget(void){
+	for(size_t i = 0; i < PIECES; i++){
+		pieces[i].disk = NULL;
+	}
+}
+
+bool fat_dir_start(const fat_disk *disk, u32 *cluster, fat_place *place){
+	if(*cluster == 0){
+		*cluster = disk->root_cluster;
+	}
+	*place = (fat_place){ 0 };
+	if(*cluster == 0){
+		place->sector = disk->rootdir_sect;
+		return disk->rootdir_size > 0;
+	}
+	if(!fat_is_cluster(disk, *cluster)){
+		return false;
+	}
+	place->sector = fat_sector(disk, *cluster);
+	return true;
+}
+
+bool fat_dir_next(fat_disk *disk, u32 *cluster, fat_place *place){
+	if(++place->index < PER_SECTOR){
+		return true;
+	}
+	place->index = 0;
+	place->sector++;
+	if(*cluster == 0){
+		return place->sector < disk->rootdir_sect + disk->rootdir_size;
+	}
+	if(place->sector < fat_sector(disk, *cluster) + disk->sectors_per_cluster){
+		return true;
+	}
+	const u32 next = fat_next(disk, *cluster);
+	if(!fat_is_cluster(disk, next)){
+		return false; // (*cluster is still the last one)
+	}
+	*cluster = next;
+	place->sector = fat_sector(disk, next);
+	return true;
+}
+
+void fat_walk_start(fat_disk *disk, fat_walk *walk, u32 directory){
+	memset(walk, 0, sizeof(*walk));
+	walk->cluster = directory;
+	if(!fat_dir_start(disk, &walk->cluster, &walk->place)){
+		walk->failed = true;
+	}
+}
+
+// Part of a long name
+static void add_part(fat_walk *walk, fat_found *found, const fat_long *part){
+	const u8 order = part->order & ~LONG_END;
+	if(part->order & LONG_END){
+		walk->order = (order <= LONG_ENTRIES) ? order : 0;
+		walk->checksum = part->checksum;
+		memset(walk->name, 0, sizeof(walk->name));
+		found->part_count = 0;
+	}else{
+		walk->order = (walk->order > 1 && order == walk->order - 1 && part->checksum == walk->checksum) ? order : 0;
+	}
+	if(found->part_count == LONG_ENTRIES){
+		found->part_count = 0;
+	}
+	found->parts[found->part_count++] = walk->place;
+	if(walk->order != 0){
+		u16 *to = &walk->name[(walk->order - 1) * LONG_CHARS];
+		memcpy(to, part->name1, sizeof(part->name1));
+		memcpy(to + 5, part->name2, sizeof(part->name2));
+		memcpy(to + 11, part->name3, sizeof(part->name3));
+	}
+}
+
+static void find_name(const fat_walk *walk, fat_found *found){
+	if(walk->order == 1 && walk->checksum == fat_checksum(found->entry.DIR_name)){
+		size_t length = 0;
+		while(length < NAME_MAX_16 && walk->name[length] != 0){
+			length++;
+		}
+		fat_from_utf16(walk->name, length, found->name);
+		if(length > 0 && strchr(found->name, '/') == NULL){
+			return;
+		}
+	}
+	fat_short_name(&found->entry, found->name); // (it doesn't have a long one, or it's for something else)
+}
+
+bool fat_walk_next(fat_disk *disk, fat_walk *walk, fat_found *found){
+	found->part_count = 0;
+	walk->order = 0;
+	while(!walk->failed && walk->count < DIR_MAX){
+		const fat_dir *entries = fat_dir_read(disk, walk->place.sector);
+		if(entries == NULL){
+			walk->failed = true;
+			return false;
+		}
+		const fat_dir *entry = &entries[walk->place.index];
+		if(entry->DIR_name[0] == 0){
+			return false;
+		}
+		bool is_file = false;
+		if(entry->DIR_name[0] != NAME_DELETED && entry->DIR_attr == ATTR_LONG_NAME){
+			add_part(walk, found, (const fat_long *)entry);
+		}else if(entry->DIR_name[0] == NAME_DELETED || (entry->DIR_attr & ATTR_VOLUME_ID)){
+			found->part_count = 0;
+			walk->order = 0;
+		}else{
+			is_file = true;
+			found->entry = *entry;
+			found->place = walk->place;
+			find_name(walk, found);
+		}
+		walk->count++;
+		if(!fat_dir_next(disk, &walk->cluster, &walk->place)){
+			walk->count = DIR_MAX; // (that was the last one)
+			walk->failed = disk->failed;
+		}
+		if(is_file){
 			return true;
 		}
 	}
 	return false;
 }
 
-// Find something in the root directory
-static bool find_in_root(const fat_disk *disk, const char *name, size_t length, fat_dir *found, fat_place *place){
-	size_t index;
-	if(!find_in(disk->rootdir, disk->rootdir_size * PER_SECTOR, name, length, found, &index)){
-		return false;
-	}
-	*place = (fat_place){ disk->rootdir_sect + index / PER_SECTOR, index % PER_SECTOR };
-	return true;
+bool fat_is_root(const fat_found *found){
+	return found->place.sector == 0;
 }
 
-// and in one that isn't
-static bool find_in_dir(fat_disk *disk, const fat_dir *dir, const char *name, size_t length, fat_dir *found, fat_place *place){
-	const size_t cluster = (size_t)disk->sectors_per_cluster * SECTOR;
-	char *entries = malloc(cluster);
-	bool ok = false, more = (entries != NULL);
-	u32 current = dir->DIR_FstClusLO;
-	for(size_t at = 0; more && !ok && at < DIR_MAX; at += cluster, current = fat_next(disk, current)){
-		// (their sizes are 0: they end when their clusters do)
-		size_t index = 0;
-		more = fat_read_at(disk, current, 0, entries, cluster) == cluster;
-		ok = more && find_in((const fat_dir *)entries, cluster / sizeof(fat_dir), name, length, found, &index);
-		if(ok){
-			*place = (fat_place){ fat_sector(disk, current) + index / PER_SECTOR, index % PER_SECTOR };
+static bool find_in(fat_disk *disk, u32 directory, const char *name, size_t length, fat_found *found){
+	static fat_walk walk;
+	fat_walk_start(disk, &walk, directory);
+	while(fat_walk_next(disk, &walk, found)){
+		char other[13];
+		fat_short_name(&found->entry, other);
+		if(fat_same_name(found->name, name, length) || fat_same_name(other, name, length)){
+			found->directory = directory;
+			return true;
 		}
 	}
-	free(entries);
-	return ok;
+	return false;
 }
 
-bool fat_find_any(fat_disk *disk, const char *path, size_t path_length, fat_dir *found, fat_place *place, bool *in_root){
+static void found_root(fat_found *found){
+	memset(found, 0, sizeof(*found));
+	found->entry.DIR_attr = ATTR_DIRECTORY;
+}
+
+bool fat_find(fat_disk *disk, const char *path, size_t path_length, fat_found *found){
 	const char *end = path + path_length;
-	*in_root = true;
+	found_root(found);
 	while(1){
 		while(path < end && *path == '/'){
 			path++;
@@ -79,91 +223,65 @@ bool fat_find_any(fat_disk *disk, const char *path, size_t path_length, fat_dir 
 		if(length == 0){
 			return true;
 		}
-		fat_dir dir;
-		if(!*in_root){
-			dir = *found;
-		}
-		if(!(*in_root ? find_in_root(disk, path, length, found, place) : find_in_dir(disk, &dir, path, length, found, place))){
+		if(!(found->entry.DIR_attr & ATTR_DIRECTORY) || !find_in(disk, fat_first(disk, &found->entry), path, length, found)){
 			return false;
 		}
 		path += length;
-		if(!(found->DIR_attr & ATTR_DIRECTORY)){
-			*in_root = false;
+		if(!(found->entry.DIR_attr & ATTR_DIRECTORY)){
 			return path == end;
 		}
-		// (".." of one that's in the root is cluster 0)
-		*in_root = (found->DIR_FstClusLO == 0);
+		if(fat_first(disk, &found->entry) == 0){
+			found_root(found); // (it's ".." of one that's in the root)
+		}
 	}
 }
 
 bool fat_find_dir(fat_disk *disk, const char *path, size_t length, u32 *cluster){
-	fat_dir dir;
-	fat_place place;
-	bool in_root;
-	if(!fat_find_any(disk, path, length, &dir, &place, &in_root) || (!in_root && !(dir.DIR_attr & ATTR_DIRECTORY))){
+	static fat_found found;
+	if(!fat_find(disk, path, length, &found) || !(found.entry.DIR_attr & ATTR_DIRECTORY)){
 		return false;
 	}
-	*cluster = in_root ? 0 : dir.DIR_FstClusLO;
+	*cluster = fat_first(disk, &found.entry);
 	return true;
 }
 
-static vfs_file_entry about(const fat_dir *entry){
+static vfs_file_entry about(const fat_found *found){
 	vfs_file_entry e = {
-		.size = entry->DIR_FileSize,
-		.directory = (entry->DIR_attr & ATTR_DIRECTORY) != 0,
+		.size = found->entry.DIR_FileSize,
+		.directory = (found->entry.DIR_attr & ATTR_DIRECTORY) != 0,
 	};
-	char name[13];
-	fat_name(entry, name);
-	strcpy(e.name, name);
+	if(strlen(found->name) < sizeof(e.name)){
+		strcpy(e.name, found->name);
+	}else{
+		fat_short_name(&found->entry, e.name);
+	}
 	return e;
 }
 
-// Which entries to give, and how many there have been
-struct list {
-	vfs_file_entry *to;
-	size_t skip, max, count;
-};
-
-// false: that's all of them, or as many as there's room for
-static bool list_some(struct list *list, const fat_dir *entries, size_t count){
-	for(size_t i = 0; i < count; i++){
-		const fat_dir *entry = &entries[i];
-		if(entry->DIR_name[0] == 0 || list->count == list->max){
-			return false;
-		}
-		if(entry->DIR_name[0] == 0xE5 || (entry->DIR_attr & ATTR_VOLUME_ID) || entry->DIR_name[0] == '.'){
-			continue; // (it's been deleted, isn't a file, or is "." or "..")
-		}
-		if(list->skip > 0){
-			list->skip--;
-			continue;
-		}
-		list->to[list->count++] = about(entry);
-	}
-	return true;
-}
-
 int fat_list(fat_disk *disk, const char *path, size_t first, vfs_file_entry *to, size_t max){
-	struct list list = { .to = to, .skip = first, .max = max };
-	fat_dir dir;
-	fat_place place;
-	bool in_root;
-	if(!fat_find_any(disk, path, strlen(path), &dir, &place, &in_root)){
+	static fat_found found;
+	static fat_walk walk;
+	if(!fat_find(disk, path, strlen(path), &found)){
 		return -1;
 	}
-	if(in_root){
-		list_some(&list, disk->rootdir, disk->rootdir_size * PER_SECTOR);
-	}else if(!(dir.DIR_attr & ATTR_DIRECTORY)){
-		list_some(&list, &dir, 1);
-	}else{
-		const size_t cluster = (size_t)disk->sectors_per_cluster * SECTOR;
-		fat_dir *entries = malloc(cluster);
-		bool more = (entries != NULL);
-		for(size_t at = 0; more && at < DIR_MAX; at += cluster){
-			more = fat_read_at(disk, dir.DIR_FstClusLO, at, entries, cluster) == cluster
-				&& list_some(&list, entries, cluster / sizeof(fat_dir));
+	if(!(found.entry.DIR_attr & ATTR_DIRECTORY)){
+		if(first > 0 || max == 0){
+			return 0;
 		}
-		free(entries);
+		to[0] = about(&found);
+		return 1;
 	}
-	return list.count;
+	size_t count = 0;
+	fat_walk_start(disk, &walk, fat_first(disk, &found.entry));
+	while(count < max && fat_walk_next(disk, &walk, &found)){
+		if(found.entry.DIR_name[0] == '.'){
+			continue; // (it's "." or "..")
+		}
+		if(first > 0){
+			first--;
+			continue;
+		}
+		to[count++] = about(&found);
+	}
+	return count;
 }

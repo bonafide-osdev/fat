@@ -7,120 +7,51 @@
 // that nothing uses: a file's data is written first, then the FAT, and then its directory entry
 // (and that's first when they're being freed)
 
-#include "ctype.h"
 #include "string.h"
 #include "time.h"
 
 #include "fat.h"
 
-#define PER_SECTOR (SECTOR / sizeof(fat_dir))
-#define FREE 0
 #define MAX_SIZE 0xFFFFFFFFu
-#define DELETED 0xE5
-#define LONG_NAME_MAX 20 // (entries, for 255 characters)
+#define NUMBER_MAX 999999 // (for "A~999999.TXT")
 
-static u32 end_mark(const fat_disk *disk){
-	return (disk->type == 12) ? 0xFFF : 0xFFFF;
-}
+// A new file, or directory: what goes in its entries, and where they go
+struct new_file {
+	fat_found file;
+	int length; // of its long name (0: it doesn't need one)
+	u16 name[NAME_MAX_16];
+};
 
-// Where a cluster's entry is in the FAT
-static size_t entry_at(const fat_disk *disk, u32 cluster){
-	return (disk->type == 12) ? cluster + cluster / 2 : cluster * 2;
-}
-
-static void set_next(fat_disk *disk, u32 cluster, u32 next){
-	const size_t at = entry_at(disk, cluster);
-	u8 *entry = &disk->fat[at];
-	if(disk->type == 16){
-		entry[0] = next;
-		entry[1] = next >> 8;
-	}else if(cluster & 1){ // (each is a byte and a half)
-		entry[0] = (entry[0] & 0x0F) | (next << 4);
-		entry[1] = next >> 4;
-	}else{
-		entry[0] = next;
-		entry[1] = (entry[1] & 0xF0) | ((next >> 8) & 0x0F);
+// Have at least this many clusters, that start with *first (0: there aren't any yet).
+// false: there's no room, and nothing has changed
+static bool have_clusters(fat_disk *disk, u32 *first, u32 count){
+	u32 old_last = 0;
+	if(count > 0 && fat_is_cluster(disk, *first)){
+		u32 index = count - 1;
+		old_last = fat_skip(disk, *first, &index);
+		count = index;
 	}
-	disk->fat_changed[at / SECTOR] = true;
-	disk->fat_changed[(at + 1) / SECTOR] = true;
-}
-
-static bool write_fat_sector(fat_disk *disk, u32 i){
-	for(u32 copy = 0; disk->fat_changed[i] && copy < disk->fat_count; copy++){
-		if(!sd_write(disk, disk->fat_sect + copy * disk->fat_size + i, 1, &disk->fat[i * SECTOR])){
-			return false;
-		}
-	}
-	disk->fat_changed[i] = false;
-	return true;
-}
-
-// Write what's changed in the FAT, to all of its copies. link is a cluster that has new ones after
-// it (0: there isn't one). That's written last, so it never says that free ones are part of a file
-static bool write_fat(fat_disk *disk, u32 link){
-	const u32 first = entry_at(disk, link) / SECTOR, last = (entry_at(disk, link) + 1) / SECTOR;
-	for(u32 i = 0; i < disk->fat_size; i++){
-		if((link == 0 || i < first || i > last) && !write_fat_sector(disk, i)){
-			return false;
-		}
-	}
-	return link == 0 || (write_fat_sector(disk, last) && write_fat_sector(disk, first));
-}
-
-// Take a free cluster. (It's the end of whatever it's put in.) 0: there aren't any
-static u32 new_cluster(fat_disk *disk){
-	for(u32 i = 0; i < disk->clusters; i++){
-		const u32 cluster = 2 + (disk->last_new - 1 + i) % disk->clusters;
-		if(fat_next(disk, cluster) == FREE){
-			set_next(disk, cluster, end_mark(disk));
-			disk->last_new = cluster;
-			return cluster;
-		}
-	}
-	return 0;
-}
-
-// Free this cluster, and all that are after it
-static void free_clusters(fat_disk *disk, u32 cluster){
-	while(fat_is_cluster(disk, cluster)){
-		const u32 next = fat_next(disk, cluster);
-		set_next(disk, cluster, FREE);
-		cluster = next;
-	}
-}
-
-// Have at least this many clusters, that start with *first (0: there aren't any yet). *link is for
-// write_fat. false: there's no room, and nothing has changed
-static bool have_clusters(fat_disk *disk, u32 *first, u32 count, u32 *link){
-	u32 last = 0, cluster = *first;
-	*link = 0;
-	for(; count > 0 && fat_is_cluster(disk, cluster); count--){
-		last = cluster;
-		cluster = fat_next(disk, cluster);
-	}
-	const u32 old_last = last;
-	u32 first_new = 0;
+	// (the file isn't joined to these until we have them all)
+	u32 first_new = 0, last = 0;
 	for(; count > 0; count--){
-		cluster = new_cluster(disk);
+		const u32 cluster = fat_new_cluster(disk);
 		if(cluster == 0){
-			free_clusters(disk, first_new);
-			if(old_last != 0){
-				set_next(disk, old_last, end_mark(disk));
-			}
+			fat_free_clusters(disk, first_new);
 			return false;
 		}
 		if(first_new == 0){
 			first_new = cluster;
-		}
-		if(last != 0){
-			set_next(disk, last, cluster);
+		}else{
+			fat_set_next(disk, last, cluster);
 		}
 		last = cluster;
 	}
-	if(old_last == 0 && first_new != 0){
+	if(first_new != 0 && old_last != 0){
+		disk->link = old_last;
+		fat_set_next(disk, old_last, first_new);
+	}else if(first_new != 0){
 		*first = first_new;
 	}
-	*link = (first_new != 0) ? old_last : 0;
 	return true;
 }
 
@@ -128,9 +59,13 @@ static bool have_clusters(fat_disk *disk, u32 *first, u32 count, u32 *link){
 static bool write_at(fat_disk *disk, u32 cluster, size_t offset, const char *from, size_t length){
 	static const char zeros[SECTOR];
 	const size_t size = (size_t)disk->sectors_per_cluster * SECTOR;
-	for(; offset >= size; offset -= size){
-		cluster = fat_next(disk, cluster);
+	fat_dir_forget(); // (these could have been a directory's)
+	u32 index = offset / size;
+	cluster = fat_skip(disk, cluster, &index);
+	if(index != 0){
+		return false;
 	}
+	offset %= size;
 	while(length > 0){
 		if(!fat_is_cluster(disk, cluster)){
 			return false;
@@ -172,155 +107,172 @@ static bool write_at(fat_disk *disk, u32 cluster, size_t offset, const char *fro
 	return true;
 }
 
-// Write one of a directory's sectors
-static bool write_dir_sector(fat_disk *disk, u32 sector, const fat_dir entries[PER_SECTOR]){
-	if(!sd_write(disk, sector, 1, entries)){
-		return false;
-	}
-	if(sector >= disk->rootdir_sect && sector < disk->rootdir_sect + disk->rootdir_size){
-		memcpy(&disk->rootdir[(sector - disk->rootdir_sect) * PER_SECTOR], entries, SECTOR);
-	}
-	return true;
-}
-
-static bool write_entry(fat_disk *disk, const fat_place *place, const fat_dir *entry){
-	fat_dir entries[PER_SECTOR];
-	if(!sd_read(disk, place->sector, 1, entries)){
-		return false;
-	}
-	entries[place->index] = *entry;
-	return write_dir_sector(disk, place->sector, entries);
-}
-
-// What a file would be called in its directory entry. false: it can't be
-static bool make_name(const char *name, u8 entry[11]){
-	const char *dot = strrchr(name, '.');
-	const size_t length = strlen(name), base = (dot != NULL) ? (size_t)(dot - name) : length;
-	if(base == 0 || base > 8 || length - base > 4){
-		return false;
-	}
-	memset(entry, ' ', 11);
-	for(size_t i = 0; i < length; i++){
-		const unsigned char c = name[i];
-		if(i == base){
-			continue; // (the dot isn't in it)
-		}
-		if(c <= ' ' || c >= 127 || strchr("\"*+,./:;<=>?[\\]|", c) != NULL){
+// Write some entries, which are in order. (Those that are in the same sector are written together)
+static bool write_entries(fat_disk *disk, const fat_place *places, const fat_dir *entries, size_t count){
+	for(size_t i = 0; i < count; ){
+		fat_dir sector[PER_SECTOR];
+		const fat_dir *old = fat_dir_read(disk, places[i].sector);
+		if(old == NULL){
 			return false;
 		}
-		entry[(i < base) ? i : 8 + i - base - 1] = toupper(c);
-	}
-	return true;
-}
-
-// The sector that's after this one in a directory (its first: sector is 0). 0: there isn't one.
-// cluster is which it's in (0: it's the root one)
-static u32 next_dir_sector(const fat_disk *disk, u32 sector, u32 *cluster){
-	if(*cluster == 0){
-		sector = (sector == 0) ? disk->rootdir_sect : sector + 1;
-		return (sector < disk->rootdir_sect + disk->rootdir_size) ? sector : 0;
-	}
-	if(sector == 0){
-		return fat_is_cluster(disk, *cluster) ? fat_sector(disk, *cluster) : 0;
-	}
-	if(++sector < fat_sector(disk, *cluster) + disk->sectors_per_cluster){
-		return sector;
-	}
-	const u32 next = fat_next(disk, *cluster);
-	if(!fat_is_cluster(disk, next)){
-		return 0;
-	}
-	*cluster = next;
-	return fat_sector(disk, next);
-}
-
-// What's after the last entry might not be 0 any more, once there's another one
-static bool end_directory(fat_disk *disk, u32 cluster, fat_place place){
-	fat_dir entries[PER_SECTOR];
-	if(++place.index == PER_SECTOR){
-		place.index = 0;
-		place.sector = next_dir_sector(disk, place.sector, &cluster);
-		if(place.sector == 0){
-			return true; // (it's full)
+		memcpy(sector, old, SECTOR);
+		const u32 which = places[i].sector;
+		for(; i < count && places[i].sector == which; i++){
+			sector[places[i].index] = entries[i];
 		}
-	}
-	if(!sd_read(disk, place.sector, 1, entries)){
-		return false;
-	}
-	if(entries[place.index].DIR_name[0] == 0){
-		return true;
-	}
-	memset(&entries[place.index], 0, sizeof(fat_dir));
-	return write_dir_sector(disk, place.sector, entries);
-}
-
-// A file can have a long name, in the entries that are before its own. Those have to go too
-static bool delete_long_name(fat_disk *disk, u32 cluster, const fat_place *file){
-	fat_place parts[LONG_NAME_MAX];
-	size_t count = 0;
-	fat_dir entries[PER_SECTOR];
-	for(u32 sector = 0; (sector = next_dir_sector(disk, sector, &cluster)) != 0; ){
-		if(!sd_read(disk, sector, 1, entries)){
+		if(!fat_dir_write(disk, which, sector)){
 			return false;
 		}
-		for(size_t i = 0; i < PER_SECTOR; i++){
-			if(sector == file->sector && i == file->index){
-				while(count > 0){
-					const fat_place *part = &parts[--count];
-					if(!sd_read(disk, part->sector, 1, entries)){
-						return false;
-					}
-					entries[part->index].DIR_name[0] = DELETED;
-					if(!write_dir_sector(disk, part->sector, entries)){
-						return false;
-					}
-				}
-				return true;
-			}
-			const bool is_part = entries[i].DIR_name[0] != DELETED && entries[i].DIR_attr == ATTR_LONG_NAME;
-			if(!is_part || count == LONG_NAME_MAX){
-				count = 0;
-			}
-			if(is_part){
-				parts[count++] = (fat_place){ sector, i };
-			}
+	}
+	return true;
+}
+
+static bool write_entry(fat_disk *disk, const fat_found *file){
+	return write_entries(disk, &file->place, &file->entry, 1);
+}
+
+// What's after the last entry might not be 0 any more, once there are others. Anything that isn't
+// from here is made to be
+static bool clear_entries(fat_disk *disk, u32 cluster, fat_place place, size_t count){
+	for(; count > 0; count--){
+		const fat_dir *entries = fat_dir_read(disk, place.sector), none = { 0 };
+		if(entries == NULL){
+			return false;
+		}
+		if(entries[place.index].DIR_name[0] != 0 && !write_entries(disk, &place, &none, 1)){
+			return false;
+		}
+		if(!fat_dir_next(disk, &cluster, &place)){
+			return !disk->failed;
 		}
 	}
 	return true;
 }
 
-// Find somewhere for a new entry in a directory (0: the root one), which gets bigger if it has to
-static vfs_file_status find_room(fat_disk *disk, u32 cluster, fat_place *place){
-	fat_dir entries[PER_SECTOR];
-	const bool root = (cluster == 0);
-	for(u32 sector = 0; (sector = next_dir_sector(disk, sector, &cluster)) != 0; ){
-		if(!sd_read(disk, sector, 1, entries)){
-			return vfs_file_error;
-		}
-		for(size_t i = 0; i < PER_SECTOR; i++){
-			const u8 first = entries[i].DIR_name[0];
-			*place = (fat_place){ sector, i };
-			if(first == DELETED || (first == 0 && end_directory(disk, cluster, *place))){
-				return vfs_file_ok;
-			}
-			if(first == 0){
-				return vfs_file_error;
-			}
-		}
-	}
-	if(root){
-		return vfs_file_full; // (it can't)
-	}
-	const u32 new = new_cluster(disk);
+// Give a directory another cluster (cluster is its last one)
+static vfs_file_status make_longer(fat_disk *disk, u32 cluster){
+	const u32 new = fat_new_cluster(disk);
 	if(new == 0){
 		return vfs_file_full;
 	}
 	if(!write_at(disk, new, 0, NULL, (size_t)disk->sectors_per_cluster * SECTOR)){
 		return vfs_file_error;
 	}
-	set_next(disk, cluster, new);
-	*place = (fat_place){ fat_sector(disk, new), 0 };
-	return write_fat(disk, cluster) ? vfs_file_ok : vfs_file_error;
+	disk->link = cluster;
+	fat_set_next(disk, cluster, new);
+	return fat_save(disk) ? vfs_file_ok : vfs_file_error;
+}
+
+// Find somewhere for a new file's entries, which have to be next to each other. The directory gets
+// bigger if it has to
+static vfs_file_status find_room(fat_disk *disk, fat_found *file){
+	const size_t needed = file->part_count + 1;
+	fat_place places[LONG_ENTRIES + 1], end = { 0 }, at;
+	u32 cluster = file->directory, end_cluster = 0;
+	size_t count = 0, after_end = 0;
+	if(!fat_dir_start(disk, &cluster, &at)){
+		return vfs_file_error;
+	}
+	for(u32 total = 1; count < needed; total++){
+		if(after_end == 0){
+			const fat_dir *entries = fat_dir_read(disk, at.sector);
+			if(entries == NULL){
+				return vfs_file_error;
+			}
+			const u8 first = entries[at.index].DIR_name[0];
+			if(first == 0){
+				end = at;
+				end_cluster = cluster;
+				after_end = 1;
+			}else if(first != NAME_DELETED){
+				count = 0;
+			}
+			if(first == 0 || first == NAME_DELETED){
+				places[count++] = at;
+			}
+		}else{
+			places[count++] = at;
+			after_end++;
+		}
+		if(count == needed){
+			break;
+		}
+		const fat_place last = at;
+		if(total == 65536){
+			return vfs_file_full; // (that's as many as there can be)
+		}
+		if(!fat_dir_next(disk, &cluster, &at)){
+			if(disk->failed){
+				return vfs_file_error;
+			}
+			if(cluster == 0){
+				return vfs_file_full; // (it's the root one, which can't be longer)
+			}
+			const vfs_file_status status = make_longer(disk, cluster);
+			if(status != vfs_file_ok){
+				return status;
+			}
+			at = last;
+			if(!fat_dir_next(disk, &cluster, &at)){
+				return vfs_file_error;
+			}
+		}
+	}
+	// (and the one after them)
+	if(after_end > 0 && !clear_entries(disk, end_cluster, end, after_end + 1)){
+		return vfs_file_error;
+	}
+	memcpy(file->parts, places, file->part_count * sizeof(places[0]));
+	file->place = places[needed - 1];
+	return vfs_file_ok;
+}
+
+// Write a new file's entries. (The long name's are first, so it never has only some of that)
+static bool write_new(fat_disk *disk, const struct new_file *new){
+	fat_dir entries[LONG_ENTRIES + 1];
+	fat_place places[LONG_ENTRIES + 1];
+	const u32 parts = new->file.part_count;
+	for(u32 i = 0; i < parts; i++){
+		const u32 order = parts - i; // (the end of the name is first)
+		u16 text[LONG_CHARS];
+		for(u32 c = 0; c < LONG_CHARS; c++){
+			const int at = (order - 1) * LONG_CHARS + c;
+			text[c] = (at < new->length) ? new->name[at] : (at == new->length) ? 0 : 0xFFFF;
+		}
+		fat_long part = {
+			.order = order | ((i == 0) ? LONG_END : 0),
+			.attr = ATTR_LONG_NAME,
+			.checksum = fat_checksum(new->file.entry.DIR_name),
+		};
+		memcpy(part.name1, text, sizeof(part.name1));
+		memcpy(part.name2, text + 5, sizeof(part.name2));
+		memcpy(part.name3, text + 11, sizeof(part.name3));
+		memcpy(&entries[i], &part, sizeof(part));
+		places[i] = new->file.parts[i];
+	}
+	entries[parts] = new->file.entry;
+	places[parts] = new->file.place;
+	return write_entries(disk, places, entries, parts + 1);
+}
+
+// Give a new file a name that nothing else in its directory has, for those that only know short ones
+static vfs_file_status number_name(fat_disk *disk, struct new_file *new){
+	static fat_walk walk;
+	static fat_found other;
+	u32 last = 0;
+	fat_walk_start(disk, &walk, new->file.directory);
+	while(fat_walk_next(disk, &walk, &other)){
+		const u32 number = fat_name_number(new->file.entry.DIR_name, other.entry.DIR_name);
+		last = (number > last) ? number : last;
+	}
+	if(walk.failed){
+		return vfs_file_error;
+	}
+	if(last >= NUMBER_MAX){
+		return vfs_file_full;
+	}
+	fat_number_name(new->file.entry.DIR_name, last + 1);
+	return vfs_file_ok;
 }
 
 // It's been written now
@@ -335,110 +287,127 @@ static void set_times(fat_dir *file){
 	file->DIR_LstAccDate = file->DIR_WrtDate;
 }
 
-// Get ready to make a file, in *directory (0: the root one). Its entry's written once it has its data
-static vfs_file_status make(fat_disk *disk, const char *path, fat_dir *file, fat_place *place, u32 *directory){
+// Get ready to make a file. Its entries are written once it has its data
+static vfs_file_status make(fat_disk *disk, const char *path, struct new_file *new){
 	const char *slash = strrchr(path, '/');
 	const char *name = (slash != NULL) ? slash + 1 : path;
-	if(*name == '\0' || !fat_find_dir(disk, path, name - path, directory)){
+	fat_dir *entry = &new->file.entry;
+	memset(new, 0, sizeof(*new));
+	if(*name == '\0' || !fat_find_dir(disk, path, name - path, &new->file.directory)){
 		return vfs_file_not_found;
 	}
-	memset(file, 0, sizeof(*file));
-	if(!make_name(name, file->DIR_name)){
+	new->length = fat_to_utf16(name, new->name);
+	if(new->length <= 0){
 		return vfs_file_bad_name;
 	}
-	set_times(file);
-	file->DIR_CrtTime = file->DIR_WrtTime;
-	file->DIR_CrtDate = file->DIR_WrtDate;
-	return find_room(disk, *directory, place);
+	bool number;
+	if(fat_make_short(name, entry, &number)){
+		new->length = 0;
+	}
+	if(number){
+		const vfs_file_status status = number_name(disk, new);
+		if(status != vfs_file_ok){
+			return status;
+		}
+	}
+	new->file.part_count = (new->length + LONG_CHARS - 1) / LONG_CHARS;
+	set_times(entry);
+	entry->DIR_CrtTime = entry->DIR_WrtTime;
+	entry->DIR_CrtDate = entry->DIR_WrtDate;
+	return find_room(disk, &new->file);
 }
 
 // Its entry doesn't have any clusters, so they can be freed
-static bool free_file(fat_disk *disk, const fat_place *place, const fat_dir *entry, u32 cluster){
-	if(!write_entry(disk, place, entry)){
-		return false;
-	}
-	free_clusters(disk, cluster);
-	return write_fat(disk, 0);
+static bool free_file(fat_disk *disk, u32 cluster){
+	fat_free_clusters(disk, cluster);
+	return fat_save(disk);
 }
 
-static vfs_file_status write_data(fat_disk *disk, fat_dir *file, const fat_place *place, u64 at, const char *data, u32 count){
+// new is for if it is (otherwise, NULL)
+static vfs_file_status write_data(fat_disk *disk, fat_found *file, struct new_file *new, u64 at, const char *data, u32 count){
 	if(at + count > MAX_SIZE){
 		return vfs_file_full;
 	}
 	const u32 end = at + count, cluster_size = disk->sectors_per_cluster * SECTOR;
-	const u32 old_size = file->DIR_FileSize;
-	u32 first = file->DIR_FstClusLO, link;
+	const u32 old_size = file->entry.DIR_FileSize;
+	u32 first = fat_first(disk, &file->entry);
 	const u32 size = (end > old_size) ? end : old_size;
-	if(!have_clusters(disk, &first, size / cluster_size + (size % cluster_size != 0), &link)){
-		return write_fat(disk, 0) ? vfs_file_full : vfs_file_error;
+	if(!have_clusters(disk, &first, size / cluster_size + (size % cluster_size != 0))){
+		return fat_save(disk) ? vfs_file_full : vfs_file_error;
 	}
 	// (what's between the old end and the new data is all 0)
 	if((at > old_size && !write_at(disk, first, old_size, NULL, at - old_size))
-	   || !write_at(disk, first, at, data, count) || !write_fat(disk, link)){
+	   || !write_at(disk, first, at, data, count) || !fat_save(disk)){
 		return vfs_file_error;
 	}
-	file->DIR_FstClusLO = first;
-	file->DIR_FileSize = size;
-	set_times(file);
-	return write_entry(disk, place, file) ? vfs_file_ok : vfs_file_error;
+	fat_set_first(disk, &file->entry, first);
+	file->entry.DIR_FileSize = size;
+	set_times(&file->entry);
+	return ((new != NULL) ? write_new(disk, new) : write_entry(disk, file)) ? vfs_file_ok : vfs_file_error;
 }
 
-// Take out a file's, or a directory's, entry, and free what it has
-static vfs_file_status delete(fat_disk *disk, const char *path, fat_dir *file, const fat_place *place){
-	const char *slash = strrchr(path, '/');
-	u32 directory;
-	if(!fat_find_dir(disk, path, (slash != NULL) ? (size_t)(slash - path) : 0, &directory)
-	   || !delete_long_name(disk, directory, place)){
-		return vfs_file_error;
+// Take out a file's, or a directory's, entries, and free what it has
+static vfs_file_status delete(fat_disk *disk, const fat_found *file){
+	fat_dir entries[LONG_ENTRIES + 1];
+	fat_place places[LONG_ENTRIES + 1];
+	for(u32 i = 0; i <= file->part_count; i++){
+		places[i] = (i < file->part_count) ? file->parts[i] : file->place;
+		const fat_dir *old = fat_dir_read(disk, places[i].sector);
+		if(old == NULL){
+			return vfs_file_error;
+		}
+		entries[i] = old[places[i].index];
+		entries[i].DIR_name[0] = NAME_DELETED;
 	}
-	file->DIR_name[0] = DELETED;
-	return free_file(disk, place, file, file->DIR_FstClusLO) ? vfs_file_ok : vfs_file_error;
+	// (the sector with the file's own is first, and then backwards, so what's left always has its start)
+	for(size_t end = file->part_count + 1, first; end > 0; end = first){
+		first = end - 1;
+		while(first > 0 && places[first - 1].sector == places[end - 1].sector){
+			first--;
+		}
+		if(!write_entries(disk, &places[first], &entries[first], end - first)){
+			return vfs_file_error;
+		}
+	}
+	return free_file(disk, fat_first(disk, &file->entry)) ? vfs_file_ok : vfs_file_error;
 }
 
 static vfs_file_status make_directory(fat_disk *disk, const char *path){
-	fat_dir dir;
-	fat_place place;
-	u32 parent;
-	const vfs_file_status status = make(disk, path, &dir, &place, &parent);
+	static struct new_file new;
+	const vfs_file_status status = make(disk, path, &new);
 	if(status != vfs_file_ok){
 		return status;
 	}
-	const u32 cluster = new_cluster(disk);
+	const u32 cluster = fat_new_cluster(disk);
 	if(cluster == 0){
-		return vfs_file_full;
+		return disk->failed ? vfs_file_error : vfs_file_full;
 	}
-	dir.DIR_attr = ATTR_DIRECTORY;
-	dir.DIR_FstClusLO = cluster;
+	new.file.entry.DIR_attr = ATTR_DIRECTORY;
+	fat_set_first(disk, &new.file.entry, cluster);
 	// It starts with itself ("."), and the one that it's in ("..")
 	fat_dir entries[PER_SECTOR];
 	memset(entries, 0, sizeof(entries));
-	entries[0] = entries[1] = dir;
-	memcpy(entries[0].DIR_name, ".          ", sizeof(dir.DIR_name));
-	memcpy(entries[1].DIR_name, "..         ", sizeof(dir.DIR_name));
-	entries[1].DIR_FstClusLO = parent;
+	entries[0] = entries[1] = new.file.entry;
+	memcpy(entries[0].DIR_name, ".          ", sizeof(entries[0].DIR_name));
+	memcpy(entries[1].DIR_name, "..         ", sizeof(entries[1].DIR_name));
+	entries[0].NTreserved = entries[1].NTreserved = 0;
+	fat_set_first(disk, &entries[1], new.file.directory);
 	return (write_at(disk, cluster, 0, NULL, (size_t)disk->sectors_per_cluster * SECTOR)
-		&& sd_write(disk, fat_sector(disk, cluster), 1, entries) && write_fat(disk, 0)
-		&& write_entry(disk, &place, &dir)) ? vfs_file_ok : vfs_file_error;
+		&& sd_write(disk, fat_sector(disk, cluster), 1, entries) && fat_save(disk)
+		&& write_new(disk, &new)) ? vfs_file_ok : vfs_file_error;
 }
 
 // Is there nothing in it, apart from "." and ".." ?
 static vfs_file_status is_empty(fat_disk *disk, u32 cluster){
-	fat_dir entries[PER_SECTOR];
-	for(u32 sector = 0; (sector = next_dir_sector(disk, sector, &cluster)) != 0; ){
-		if(!sd_read(disk, sector, 1, entries)){
-			return vfs_file_error;
-		}
-		for(size_t i = 0; i < PER_SECTOR; i++){
-			const u8 first = entries[i].DIR_name[0];
-			if(first == 0){
-				return vfs_file_ok;
-			}
-			if(first != DELETED && first != '.' && !(entries[i].DIR_attr & ATTR_VOLUME_ID)){
-				return vfs_file_not_empty;
-			}
+	static fat_walk walk;
+	static fat_found found;
+	fat_walk_start(disk, &walk, cluster);
+	while(fat_walk_next(disk, &walk, &found)){
+		if(found.entry.DIR_name[0] != '.'){
+			return vfs_file_not_empty;
 		}
 	}
-	return vfs_file_ok;
+	return walk.failed ? vfs_file_error : vfs_file_ok;
 }
 
 // Make or delete a directory
@@ -448,10 +417,8 @@ static vfs_file_status change_directory(fat_disk *disk, const vfs_file_ask *ask)
 	for(size_t length = strlen(path); length > 0 && path[length - 1] == '/'; ){
 		path[--length] = '\0'; // (these don't matter)
 	}
-	fat_dir dir;
-	fat_place place;
-	bool in_root;
-	if(!fat_find_any(disk, path, strlen(path), &dir, &place, &in_root)){
+	static fat_found dir;
+	if(!fat_find(disk, path, strlen(path), &dir)){
 		if(!(ask->flags & VFS_FILE_CREATE) || (ask->flags & VFS_FILE_DELETE)){
 			return vfs_file_not_found;
 		}
@@ -460,69 +427,77 @@ static vfs_file_status change_directory(fat_disk *disk, const vfs_file_ask *ask)
 	if(!(ask->flags & VFS_FILE_DELETE)){
 		return vfs_file_exists;
 	}
-	if(in_root){
-		return vfs_file_error;
+	if(fat_is_root(&dir)){
+		return vfs_file_bad_name;
 	}
-	if(!(dir.DIR_attr & ATTR_DIRECTORY)){
+	if(!(dir.entry.DIR_attr & ATTR_DIRECTORY)){
 		return vfs_file_not_directory;
 	}
-	if(dir.DIR_name[0] == '.'){
+	if(dir.entry.DIR_name[0] == '.'){
 		return vfs_file_bad_name; // (that's not its real entry)
 	}
-	if(!disk->writable || (dir.DIR_attr & ATTR_READ_ONLY)){
+	if(!disk->writable || (dir.entry.DIR_attr & ATTR_READ_ONLY)){
 		return vfs_file_read_only;
 	}
-	const vfs_file_status status = is_empty(disk, dir.DIR_FstClusLO);
-	return (status == vfs_file_ok) ? delete(disk, path, &dir, &place) : status;
+	const vfs_file_status status = is_empty(disk, fat_first(disk, &dir.entry));
+	return (status == vfs_file_ok) ? delete(disk, &dir) : status;
 }
 
-vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size){
-	fat_dir file;
-	fat_place place;
-	bool in_root;
-	u32 directory;
-	if(ask->flags & VFS_FILE_DIRECTORY){
-		return change_directory(disk, ask);
-	}
-	const bool new = !fat_find_any(disk, ask->path, strlen(ask->path), &file, &place, &in_root);
-	if(!new && (in_root || (file.DIR_attr & ATTR_DIRECTORY))){
+static vfs_file_status change_file(fat_disk *disk, const vfs_file_ask *ask, u64 *size){
+	static fat_found old;
+	static struct new_file new;
+	const bool is_new = !fat_find(disk, ask->path, strlen(ask->path), &old);
+	if(!is_new && (old.entry.DIR_attr & ATTR_DIRECTORY)){
 		return (ask->flags & VFS_FILE_NEW) ? vfs_file_exists : vfs_file_is_directory;
 	}
-	if(new && (!(ask->flags & VFS_FILE_CREATE) || (ask->flags & VFS_FILE_DELETE))){
+	if(is_new && (!(ask->flags & VFS_FILE_CREATE) || (ask->flags & VFS_FILE_DELETE))){
 		return vfs_file_not_found;
 	}
-	if(!new && (ask->flags & VFS_FILE_NEW)){
+	if(!is_new && (ask->flags & VFS_FILE_NEW)){
 		return vfs_file_exists;
 	}
-	if(!disk->writable || (!new && (file.DIR_attr & ATTR_READ_ONLY))){
+	if(!disk->writable || (!is_new && (old.entry.DIR_attr & ATTR_READ_ONLY))){
 		return vfs_file_read_only;
 	}
 	if(ask->flags & VFS_FILE_DELETE){
-		return delete(disk, ask->path, &file, &place);
+		return delete(disk, &old);
 	}
-	if(new){
-		const vfs_file_status status = make(disk, ask->path, &file, &place, &directory);
+	fat_found *file = is_new ? &new.file : &old;
+	if(is_new){
+		const vfs_file_status status = make(disk, ask->path, &new);
 		if(status != vfs_file_ok){
 			return status;
 		}
 	}else if(ask->flags & VFS_FILE_TRUNCATE){
-		const u32 old_first = file.DIR_FstClusLO;
-		file.DIR_FstClusLO = 0;
-		file.DIR_FileSize = 0;
-		set_times(&file);
-		if(!free_file(disk, &place, &file, old_first)){
+		const u32 old_first = fat_first(disk, &file->entry);
+		fat_set_first(disk, &file->entry, 0);
+		file->entry.DIR_FileSize = 0;
+		set_times(&file->entry);
+		if(!write_entry(disk, file) || !free_file(disk, old_first)){
 			return vfs_file_error;
 		}
 	}
 	if(ask->count > 0){
-		const u64 at = (ask->flags & VFS_FILE_APPEND) ? file.DIR_FileSize : ask->offset;
-		const vfs_file_status status = write_data(disk, &file, &place, at, ask->data, ask->count);
+		const u64 at = (ask->flags & VFS_FILE_APPEND) ? file->entry.DIR_FileSize : ask->offset;
+		const vfs_file_status status = write_data(disk, file, is_new ? &new : NULL, at, ask->data, ask->count);
 		if(status != vfs_file_ok){
 			return status;
 		}
-	}else if(new && !write_entry(disk, &place, &file)){
+	}else if(is_new && !write_new(disk, &new)){
 		return vfs_file_error;
 	}
-	*size = file.DIR_FileSize;
+	*size = file->entry.DIR_FileSize;
 	return vfs_file_ok;
+}
+
+vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size){
+	vfs_file_status status = (ask->flags & VFS_FILE_DIRECTORY) ? change_directory(disk, ask) : change_file(disk, ask, size);
+	if(disk->failed){
+		status = vfs_file_error; // (we couldn't look for it properly)
+	}
+	if(status == vfs_file_error){
+		fat_forget(disk); // (the disk might not have what we do)
+		fat_dir_forget();
+	}
+	return status;
 }

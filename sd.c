@@ -127,29 +127,24 @@ bool sd_read(fat_disk *disk, u64 block, u32 count, void *to){
 
 // For debugging: what's in the root dir, and the start of the first file
 static void show_disk(fat_disk *disk){
-	const fat_dir *first = NULL;
-	for(size_t i = 0; i < disk->rootdir_size * (SECTOR / sizeof(fat_dir)); i++){
-		const fat_dir *entry = &disk->rootdir[i];
-		if(entry->DIR_name[0] == 0){
-			break; // (there are no more)
-		}
-		if(entry->DIR_name[0] == 0xE5 || (entry->DIR_attr & ATTR_VOLUME_ID)){
-			continue; // (it's been deleted, or isn't a file)
-		}
-		char name[13];
-		fat_name(entry, name);
-		if(entry->DIR_attr & ATTR_DIRECTORY){
-			printf("FAT: '%s' is a directory\n", name);
+	static fat_walk walk;
+	static fat_found found;
+	fat_dir first = { 0 };
+	fat_walk_start(disk, &walk, 0);
+	while(fat_walk_next(disk, &walk, &found)){
+		if(found.entry.DIR_attr & ATTR_DIRECTORY){
+			printf("FAT: '%s' is a directory\n", found.name);
 			continue;
 		}
-		printf("FAT: '%s' is %u bytes long (starts @ %u)\n", name, (unsigned)entry->DIR_FileSize, entry->DIR_FstClusLO);
-		if(first == NULL && entry->DIR_FileSize > 0){
-			first = entry;
+		printf("FAT: '%s' is %u bytes long (starts @ %u)\n", found.name, (unsigned)found.entry.DIR_FileSize,
+			(unsigned)fat_first(disk, &found.entry));
+		if(first.DIR_FileSize == 0){
+			first = found.entry;
 		}
 	}
-	if(first != NULL){
+	if(first.DIR_FileSize > 0){
 		char text[128];
-		size_t length = fat_read(disk, first, 0, text, sizeof(text));
+		size_t length = fat_read(disk, &first, 0, text, sizeof(text));
 		printf("FAT: the first file starts with: %.*s\n", (int)length, text);
 	}
 }
@@ -171,17 +166,8 @@ void sd_add_disk(const fat_disk *from){
 		return;
 	}
 	*disk = *from;
-	disk->last_new = 1;
-	disk->fat = malloc((size_t)disk->fat_size * SECTOR);
-	disk->fat_changed = calloc(disk->fat_size, sizeof(bool));
-	disk->rootdir = malloc((size_t)disk->rootdir_size * SECTOR);
-	if(disk->fat == NULL || disk->fat_changed == NULL || disk->rootdir == NULL
-	   || !sd_read(disk, disk->fat_sect, disk->fat_size, disk->fat)
-	   || !sd_read(disk, disk->rootdir_sect, disk->rootdir_size, disk->rootdir)){
+	if(!fat_start(disk)){
 		printf("FAT: can't use this disk\n");
-		free(disk->fat);
-		free(disk->fat_changed);
-		free(disk->rootdir);
 		free(disk);
 		return;
 	}

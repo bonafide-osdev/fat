@@ -7,44 +7,35 @@
 
 #include "fat.h"
 
-void fat_name(const fat_dir *entry, char name[13]){
-	size_t length = 0;
-	for(size_t i = 0; i < sizeof(entry->DIR_name); i++){
-		if(entry->DIR_name[i] == ' '){
-			continue;
-		}
-		if(i >= 8 && memchr(name, '.', length) == NULL){
-			name[length++] = '.';
-		}
-		name[length++] = entry->DIR_name[i];
-	}
-	name[length] = '\0';
-}
-
 bool fat_is_cluster(const fat_disk *disk, u32 cluster){
 	return cluster >= 2 && cluster < disk->clusters + 2;
-}
-
-u32 fat_next(const fat_disk *disk, u32 cluster){
-	size_t at = (disk->type == 12) ? cluster + cluster / 2 : cluster * 2;
-	if(at + 1 >= (size_t)disk->fat_size * SECTOR){
-		return 0;
-	}
-	u32 entry = disk->fat[at] | (disk->fat[at + 1] << 8);
-	if(disk->type == 16){
-		return entry;
-	}
-	return (cluster & 1) ? entry >> 4 : entry & 0xFFF; // (each is a byte and a half)
 }
 
 u32 fat_sector(const fat_disk *disk, u32 cluster){
 	return disk->first_data_sect + (cluster - 2) * disk->sectors_per_cluster;
 }
 
-size_t fat_read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size_t max){
+u32 fat_first(const fat_disk *disk, const fat_dir *entry){
+	return entry->DIR_FstClusLO | ((disk->type == 32) ? (u32)entry->DIR_FstClusHI << 16 : 0);
+}
+
+void fat_set_first(const fat_disk *disk, fat_dir *entry, u32 cluster){
+	entry->DIR_FstClusLO = cluster;
+	if(disk->type == 32){
+		entry->DIR_FstClusHI = cluster >> 16;
+	}
+}
+
+// Read what's in the clusters that start with this one, from an offset. (It stops at the last one)
+static size_t read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size_t max){
 	const u32 per_cluster = disk->sectors_per_cluster;
 	size_t done = 0;
 	u32 sector = offset / SECTOR; // (in this cluster, or after it)
+	if(sector >= per_cluster){
+		u32 index = sector / per_cluster;
+		cluster = fat_skip(disk, cluster, &index);
+		sector = index * per_cluster + sector % per_cluster;
+	}
 	size_t skip = offset % SECTOR;
 	while(done < max && fat_is_cluster(disk, cluster)){
 		if(sector >= per_cluster){
@@ -84,5 +75,5 @@ size_t fat_read(fat_disk *disk, const fat_dir *file, size_t offset, void *to, si
 		return 0;
 	}
 	const size_t left = file->DIR_FileSize - offset;
-	return fat_read_at(disk, file->DIR_FstClusLO, offset, to, (left < max) ? left : max);
+	return read_at(disk, fat_first(disk, file), offset, to, (left < max) ? left : max);
 }
