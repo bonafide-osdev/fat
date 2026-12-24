@@ -335,12 +335,11 @@ static void set_times(fat_dir *file){
 	file->DIR_LstAccDate = file->DIR_WrtDate;
 }
 
-// Get ready to make a file. (Its entry's written once it has its data)
-static vfs_file_status make(fat_disk *disk, const char *path, fat_dir *file, fat_place *place){
+// Get ready to make a file, in *directory (0: the root one). Its entry's written once it has its data
+static vfs_file_status make(fat_disk *disk, const char *path, fat_dir *file, fat_place *place, u32 *directory){
 	const char *slash = strrchr(path, '/');
 	const char *name = (slash != NULL) ? slash + 1 : path;
-	u32 directory;
-	if(*name == '\0' || !fat_find_dir(disk, path, name - path, &directory)){
+	if(*name == '\0' || !fat_find_dir(disk, path, name - path, directory)){
 		return vfs_file_not_found;
 	}
 	memset(file, 0, sizeof(*file));
@@ -350,12 +349,7 @@ static vfs_file_status make(fat_disk *disk, const char *path, fat_dir *file, fat
 	set_times(file);
 	file->DIR_CrtTime = file->DIR_WrtTime;
 	file->DIR_CrtDate = file->DIR_WrtDate;
-	// (it could be what a directory's called)
-	u32 other;
-	if(fat_find_dir(disk, path, strlen(path), &other)){
-		return vfs_file_error;
-	}
-	return find_room(disk, directory, place);
+	return find_room(disk, *directory, place);
 }
 
 // Its entry doesn't have any clusters, so they can be freed
@@ -389,10 +383,111 @@ static vfs_file_status write_data(fat_disk *disk, fat_dir *file, const fat_place
 	return write_entry(disk, place, file) ? vfs_file_ok : vfs_file_error;
 }
 
+// Take out a file's, or a directory's, entry, and free what it has
+static vfs_file_status delete(fat_disk *disk, const char *path, fat_dir *file, const fat_place *place){
+	const char *slash = strrchr(path, '/');
+	u32 directory;
+	if(!fat_find_dir(disk, path, (slash != NULL) ? (size_t)(slash - path) : 0, &directory)
+	   || !delete_long_name(disk, directory, place)){
+		return vfs_file_error;
+	}
+	file->DIR_name[0] = DELETED;
+	return free_file(disk, place, file, file->DIR_FstClusLO) ? vfs_file_ok : vfs_file_error;
+}
+
+static vfs_file_status make_directory(fat_disk *disk, const char *path){
+	fat_dir dir;
+	fat_place place;
+	u32 parent;
+	const vfs_file_status status = make(disk, path, &dir, &place, &parent);
+	if(status != vfs_file_ok){
+		return status;
+	}
+	const u32 cluster = new_cluster(disk);
+	if(cluster == 0){
+		return vfs_file_full;
+	}
+	dir.DIR_attr = ATTR_DIRECTORY;
+	dir.DIR_FstClusLO = cluster;
+	// It starts with itself ("."), and the one that it's in ("..")
+	fat_dir entries[PER_SECTOR];
+	memset(entries, 0, sizeof(entries));
+	entries[0] = entries[1] = dir;
+	memcpy(entries[0].DIR_name, ".          ", sizeof(dir.DIR_name));
+	memcpy(entries[1].DIR_name, "..         ", sizeof(dir.DIR_name));
+	entries[1].DIR_FstClusLO = parent;
+	return (write_at(disk, cluster, 0, NULL, (size_t)disk->sectors_per_cluster * SECTOR)
+		&& sd_write(disk, fat_sector(disk, cluster), 1, entries) && write_fat(disk, 0)
+		&& write_entry(disk, &place, &dir)) ? vfs_file_ok : vfs_file_error;
+}
+
+// Is there nothing in it, apart from "." and ".." ?
+static vfs_file_status is_empty(fat_disk *disk, u32 cluster){
+	fat_dir entries[PER_SECTOR];
+	for(u32 sector = 0; (sector = next_dir_sector(disk, sector, &cluster)) != 0; ){
+		if(!sd_read(disk, sector, 1, entries)){
+			return vfs_file_error;
+		}
+		for(size_t i = 0; i < PER_SECTOR; i++){
+			const u8 first = entries[i].DIR_name[0];
+			if(first == 0){
+				return vfs_file_ok;
+			}
+			if(first != DELETED && first != '.' && !(entries[i].DIR_attr & ATTR_VOLUME_ID)){
+				return vfs_file_not_empty;
+			}
+		}
+	}
+	return vfs_file_ok;
+}
+
+// Make or delete a directory
+static vfs_file_status change_directory(fat_disk *disk, const vfs_file_ask *ask){
+	char path[VFS_PATH_MAX];
+	strcpy(path, ask->path);
+	for(size_t length = strlen(path); length > 0 && path[length - 1] == '/'; ){
+		path[--length] = '\0'; // (these don't matter)
+	}
+	fat_dir dir;
+	fat_place place;
+	bool in_root;
+	if(!fat_find_any(disk, path, strlen(path), &dir, &place, &in_root)){
+		if(!(ask->flags & VFS_FILE_CREATE) || (ask->flags & VFS_FILE_DELETE)){
+			return vfs_file_not_found;
+		}
+		return disk->writable ? make_directory(disk, path) : vfs_file_read_only;
+	}
+	if(!(ask->flags & VFS_FILE_DELETE)){
+		return vfs_file_exists;
+	}
+	if(in_root){
+		return vfs_file_error;
+	}
+	if(!(dir.DIR_attr & ATTR_DIRECTORY)){
+		return vfs_file_not_directory;
+	}
+	if(dir.DIR_name[0] == '.'){
+		return vfs_file_bad_name; // (that's not its real entry)
+	}
+	if(!disk->writable || (dir.DIR_attr & ATTR_READ_ONLY)){
+		return vfs_file_read_only;
+	}
+	const vfs_file_status status = is_empty(disk, dir.DIR_FstClusLO);
+	return (status == vfs_file_ok) ? delete(disk, path, &dir, &place) : status;
+}
+
 vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size){
 	fat_dir file;
 	fat_place place;
-	const bool new = !fat_find(disk, ask->path, &file, &place);
+	bool in_root;
+	u32 directory;
+	if(ask->flags & VFS_FILE_DIRECTORY){
+		return change_directory(disk, ask);
+	}
+	const bool new = !fat_find_any(disk, ask->path, strlen(ask->path), &file, &place, &in_root);
+	if(!new && (in_root || (file.DIR_attr & ATTR_DIRECTORY))){
+		return (ask->flags & VFS_FILE_NEW) ? vfs_file_exists : vfs_file_is_directory;
+	}
 	if(new && (!(ask->flags & VFS_FILE_CREATE) || (ask->flags & VFS_FILE_DELETE))){
 		return vfs_file_not_found;
 	}
@@ -402,23 +497,16 @@ vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size){
 	if(!disk->writable || (!new && (file.DIR_attr & ATTR_READ_ONLY))){
 		return vfs_file_read_only;
 	}
-	const u32 old_first = new ? 0 : file.DIR_FstClusLO;
 	if(ask->flags & VFS_FILE_DELETE){
-		const char *slash = strrchr(ask->path, '/');
-		u32 directory;
-		if(!fat_find_dir(disk, ask->path, (slash != NULL) ? (size_t)(slash - ask->path) : 0, &directory)
-		   || !delete_long_name(disk, directory, &place)){
-			return vfs_file_error;
-		}
-		file.DIR_name[0] = DELETED;
-		return free_file(disk, &place, &file, old_first) ? vfs_file_ok : vfs_file_error;
+		return delete(disk, ask->path, &file, &place);
 	}
 	if(new){
-		const vfs_file_status status = make(disk, ask->path, &file, &place);
+		const vfs_file_status status = make(disk, ask->path, &file, &place, &directory);
 		if(status != vfs_file_ok){
 			return status;
 		}
 	}else if(ask->flags & VFS_FILE_TRUNCATE){
+		const u32 old_first = file.DIR_FstClusLO;
 		file.DIR_FstClusLO = 0;
 		file.DIR_FileSize = 0;
 		set_times(&file);

@@ -65,9 +65,7 @@ static bool find_in_dir(fat_disk *disk, const fat_dir *dir, const char *name, si
 	return ok;
 }
 
-// Find a file, or a directory, from this much of a path. in_root: it's the root one (so found and
-// place aren't anything)
-static bool find_any(fat_disk *disk, const char *path, size_t path_length, fat_dir *found, fat_place *place, bool *in_root){
+bool fat_find_any(fat_disk *disk, const char *path, size_t path_length, fat_dir *found, fat_place *place, bool *in_root){
 	const char *end = path + path_length;
 	*in_root = true;
 	while(1){
@@ -98,16 +96,11 @@ static bool find_any(fat_disk *disk, const char *path, size_t path_length, fat_d
 	}
 }
 
-bool fat_find(fat_disk *disk, const char *path, fat_dir *found, fat_place *place){
-	bool in_root;
-	return find_any(disk, path, strlen(path), found, place, &in_root) && !in_root && !(found->DIR_attr & ATTR_DIRECTORY);
-}
-
 bool fat_find_dir(fat_disk *disk, const char *path, size_t length, u32 *cluster){
 	fat_dir dir;
 	fat_place place;
 	bool in_root;
-	if(!find_any(disk, path, length, &dir, &place, &in_root) || (!in_root && !(dir.DIR_attr & ATTR_DIRECTORY))){
+	if(!fat_find_any(disk, path, length, &dir, &place, &in_root) || (!in_root && !(dir.DIR_attr & ATTR_DIRECTORY))){
 		return false;
 	}
 	*cluster = in_root ? 0 : dir.DIR_FstClusLO;
@@ -155,7 +148,7 @@ int fat_list(fat_disk *disk, const char *path, size_t first, vfs_file_entry *to,
 	fat_dir dir;
 	fat_place place;
 	bool in_root;
-	if(!find_any(disk, path, strlen(path), &dir, &place, &in_root)){
+	if(!fat_find_any(disk, path, strlen(path), &dir, &place, &in_root)){
 		return -1;
 	}
 	if(in_root){

@@ -5,7 +5,7 @@
 
 // A FAT12 (and FAT16) driver for bfos
 //
-// TODO: Fat 32 is currently unsupported, and so are long names and making directories.
+// TODO: Fat 32 is currently unsupported, and so are long names.
 //
 // By John Hawthorn
 
@@ -167,6 +167,19 @@ static void list_files(const vfs_file_ask *ask){
 	}
 }
 
+static bool find_file(fat_disk *disk, const char *path, fat_dir *file, u32 *status){
+	fat_place place;
+	bool in_root;
+	if(!fat_find_any(disk, path, strlen(path), file, &place, &in_root)){
+		return false; // (it's not found)
+	}
+	if(in_root || (file->DIR_attr & ATTR_DIRECTORY)){
+		*status = vfs_file_is_directory;
+		return false;
+	}
+	return true;
+}
+
 // VFS wants some of a file, for a program
 static void read_file(const vfs_file_ask *vfr){
 	static union {
@@ -176,8 +189,7 @@ static void read_file(const vfs_file_ask *vfr){
 	r.reply = (vfs_file_answer){ .uid = vfr->uid, .status = vfs_file_not_found };
 	fat_disk *disk = sd_find(vfr->disk);
 	fat_dir file;
-	fat_place place;
-	if(disk != NULL && memchr(vfr->path, '\0', sizeof(vfr->path)) != NULL && fat_find(disk, vfr->path, &file, &place)){
+	if(disk != NULL && memchr(vfr->path, '\0', sizeof(vfr->path)) != NULL && find_file(disk, vfr->path, &file, &r.reply.status)){
 		const u32 max = (vfr->count < VFS_FILE_READ_MAX) ? vfr->count : VFS_FILE_READ_MAX;
 		const u64 left = (vfr->offset < file.DIR_FileSize) ? file.DIR_FileSize - vfr->offset : 0;
 		const u32 count = (left < max) ? left : max;

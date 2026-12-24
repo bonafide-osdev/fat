@@ -92,16 +92,18 @@ bool fat_check(const void *sector, u64 blocks, fat_disk *disk); // is it one ? (
 
 // from fat12.c
 void fat_name(const fat_dir *entry, char name[13]); // (as in "HELLO.TXT")
-// Read what's in the clusters that start with this one, from an offset. (It stops at the last one)
 bool fat_is_cluster(const fat_disk *disk, u32 cluster);
 u32 fat_next(const fat_disk *disk, u32 cluster); // which is after this one. (It isn't a cluster at the end)
 u32 fat_sector(const fat_disk *disk, u32 cluster); // its first
+// Read what's in the clusters that start with this one, from an offset. (It stops at the last one)
 size_t fat_read_at(fat_disk *disk, u32 cluster, size_t offset, void *to, size_t max);
 size_t fat_read(fat_disk *disk, const fat_dir *file, size_t offset, void *to, size_t max);
 
 // from file.c
-bool fat_find(fat_disk *disk, const char *path, fat_dir *found, fat_place *place); // a file ("/dir/file.txt")
-// A directory: its first cluster (0: it's the root one). length is how much of the path it is
+// Find a file ("/dir/file.txt") or a directory. length is how much of the path it is. in_root: it's
+// the root directory, so found and place aren't anything
+bool fat_find_any(fat_disk *disk, const char *path, size_t length, fat_dir *found, fat_place *place, bool *in_root);
+// Only a directory: its first cluster (0: it's the root one)
 bool fat_find_dir(fat_disk *disk, const char *path, size_t length, u32 *cluster);
 
 // Some of what's in a directory (skipping first of them), or just the file if it's one. Returns
