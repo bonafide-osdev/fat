@@ -7,6 +7,7 @@
 
 #include "stdlib.h"
 #include "string.h"
+#include "time.h"
 
 #include "fat.h"
 
@@ -245,10 +246,24 @@ bool fat_find_dir(fat_disk *disk, const char *path, size_t length, u32 *cluster)
 	return true;
 }
 
+static u32 get_time_of(const fat_dir *entry){
+	const u32 date = entry->DIR_WrtDate, time = entry->DIR_WrtTime;
+	struct tm t = {
+		.tm_year = 80 + (date >> 9),
+		.tm_mon = (int)((date >> 5) & 15) - 1,
+		.tm_mday = date & 31,
+		.tm_hour = time >> 11,
+		.tm_min = (time >> 5) & 63,
+		.tm_sec = (time & 31) * 2,
+	};
+	return (date == 0) ? 0 : (u32)mktime(&t); // (there are no time zones)
+}
+
 static vfs_file_entry about(const fat_found *found){
 	vfs_file_entry e = {
 		.size = found->entry.DIR_FileSize,
 		.directory = (found->entry.DIR_attr & ATTR_DIRECTORY) != 0,
+		.time = get_time_of(&found->entry),
 	};
 	if(strlen(found->name) < sizeof(e.name)){
 		strcpy(e.name, found->name);

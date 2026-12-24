@@ -5,7 +5,9 @@
 
 // Writing files. If the computer stops in the middle of it, there should only be some clusters
 // that nothing uses: a file's data is written first, then the FAT, and then its directory entry
-// (and that's first when they're being freed)
+// (and that's first when they're being freed). A file that's being renamed can have both names.
+// (FAT12 has some entries that are half in one sector and half in the next, so stopping between those
+// can be worse)
 
 #include "string.h"
 #include "time.h"
@@ -347,7 +349,7 @@ static vfs_file_status write_data(fat_disk *disk, fat_found *file, struct new_fi
 }
 
 // Take out a file's, or a directory's, entries, and free what it has
-static vfs_file_status delete(fat_disk *disk, const fat_found *file){
+static vfs_file_status remove_entries(fat_disk *disk, const fat_found *file){
 	fat_dir entries[LONG_ENTRIES + 1];
 	fat_place places[LONG_ENTRIES + 1];
 	for(u32 i = 0; i <= file->part_count; i++){
@@ -369,7 +371,12 @@ static vfs_file_status delete(fat_disk *disk, const fat_found *file){
 			return vfs_file_error;
 		}
 	}
-	return free_file(disk, fat_first(disk, &file->entry)) ? vfs_file_ok : vfs_file_error;
+	return vfs_file_ok;
+}
+
+static vfs_file_status delete(fat_disk *disk, const fat_found *file){
+	const vfs_file_status status = remove_entries(disk, file);
+	return (status == vfs_file_ok && !free_file(disk, fat_first(disk, &file->entry))) ? vfs_file_error : status;
 }
 
 static vfs_file_status make_directory(fat_disk *disk, const char *path){
@@ -443,6 +450,83 @@ static vfs_file_status change_directory(fat_disk *disk, const vfs_file_ask *ask)
 	return (status == vfs_file_ok) ? delete(disk, &dir) : status;
 }
 
+// The new entry is written first, so if the computer stops then it has both, and nothing's lost
+static vfs_file_status rename_file(fat_disk *disk, const vfs_file_ask *ask){
+	static fat_found old, there;
+	static struct new_file new;
+	const char *to = ask->data;
+	const size_t length = strlen(ask->path);
+	if(ask->count == 0 || ask->count > VFS_PATH_MAX || to[ask->count - 1] != '\0'){
+		return vfs_file_bad_name;
+	}
+	if(!fat_find(disk, ask->path, length, &old)){
+		return vfs_file_not_found;
+	}
+	const bool directory = (old.entry.DIR_attr & ATTR_DIRECTORY) != 0;
+	if(fat_is_root(&old) || old.entry.DIR_name[0] == '.'){
+		return vfs_file_bad_name;
+	}
+	if(!disk->disk->writable || (old.entry.DIR_attr & ATTR_READ_ONLY)){
+		return vfs_file_read_only;
+	}
+	if(directory && strlen(to) > length && to[length] == '/'){
+		char start[VFS_PATH_MAX];
+		memcpy(start, to, length);
+		start[length] = '\0';
+		static fat_found parent;
+		if(fat_find(disk, start, length, &parent) && !fat_is_root(&parent) && parent.place.sector == old.place.sector && parent.place.index == old.place.index){
+			return vfs_file_bad_name; // (it can't be in itself)
+		}
+	}
+	const bool exists = fat_find(disk, to, strlen(to), &there);
+	const bool same = exists && !fat_is_root(&there) && there.place.sector == old.place.sector && there.place.index == old.place.index;
+	if(exists && !same){
+		if(directory || (there.entry.DIR_attr & ATTR_DIRECTORY)){
+			return vfs_file_exists;
+		}
+		if(there.entry.DIR_attr & ATTR_READ_ONLY){
+			return vfs_file_read_only;
+		}
+		// (the other file's entry gets what this one has)
+		const u32 unused = fat_first(disk, &there.entry);
+		fat_dir entry = old.entry;
+		memcpy(entry.DIR_name, there.entry.DIR_name, sizeof(entry.DIR_name));
+		entry.NTreserved = there.entry.NTreserved;
+		there.entry = entry;
+		if(!write_entry(disk, &there) || remove_entries(disk, &old) != vfs_file_ok || !free_file(disk, unused)){
+			return vfs_file_error;
+		}
+		return vfs_file_ok;
+	}
+	const char *slash = strrchr(to, '/');
+	if(same && strcmp(old.name, (slash != NULL) ? slash + 1 : to) == 0){
+		return vfs_file_ok;
+	}
+	// (if it's the same one, it has other capitals)
+	const vfs_file_status status = make(disk, to, &new);
+	if(status != vfs_file_ok){
+		return status;
+	}
+	fat_dir entry = old.entry;
+	memcpy(entry.DIR_name, new.file.entry.DIR_name, sizeof(entry.DIR_name));
+	entry.NTreserved = new.file.entry.NTreserved;
+	new.file.entry = entry;
+	if(directory && new.file.directory != old.directory){ // its ".." is another one now
+		const u32 sector = fat_sector(disk, fat_first(disk, &entry));
+		fat_dir entries[PER_SECTOR];
+		const fat_dir *all = fat_dir_read(disk, sector);
+		if(all == NULL){
+			return vfs_file_error;
+		}
+		memcpy(entries, all, SECTOR);
+		fat_set_first(disk, &entries[1], new.file.directory);
+		if(entries[1].DIR_name[0] != '.' || !fat_dir_write(disk, sector, entries)){
+			return vfs_file_error;
+		}
+	}
+	return write_new(disk, &new) ? remove_entries(disk, &old) : vfs_file_error;
+}
+
 static vfs_file_status change_file(fat_disk *disk, const vfs_file_ask *ask, u64 *size){
 	static fat_found old;
 	static struct new_file new;
@@ -491,7 +575,8 @@ static vfs_file_status change_file(fat_disk *disk, const vfs_file_ask *ask, u64 
 }
 
 vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size){
-	vfs_file_status status = (ask->flags & VFS_FILE_DIRECTORY) ? change_directory(disk, ask) : change_file(disk, ask, size);
+	vfs_file_status status = (ask->flags & VFS_FILE_RENAME) ? rename_file(disk, ask)
+		: (ask->flags & VFS_FILE_DIRECTORY) ? change_directory(disk, ask) : change_file(disk, ask, size);
 	if(disk->failed){
 		status = vfs_file_error; // (we couldn't look for it properly)
 	}
