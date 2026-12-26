@@ -277,16 +277,20 @@ static vfs_file_status number_name(fat_disk *disk, struct new_file *new){
 	return vfs_file_ok;
 }
 
-// It's been written now
-static void set_times(fat_dir *file){
-	const time_t now = time(NULL);
-	const struct tm *t = gmtime(&now);
-	if(t == NULL || t->tm_year < 80 || t->tm_year > 80 + 127){
-		return; // (FAT can't say that)
+// Say when it was written. (Something can only be from 1980 to 2107)
+static void set_time(fat_dir *file, time_t when){
+	const time_t first = 315532800;
+	const struct tm *t = gmtime((when < first) ? &first : &when);
+	if(t == NULL || t->tm_year > 80 + 127){
+		return;
 	}
 	file->DIR_WrtTime = (t->tm_hour << 11) | (t->tm_min << 5) | (t->tm_sec / 2);
 	file->DIR_WrtDate = ((t->tm_year - 80) << 9) | ((t->tm_mon + 1) << 5) | t->tm_mday;
 	file->DIR_LstAccDate = file->DIR_WrtDate;
+}
+
+static void set_times(fat_dir *file){
+	set_time(file, time(NULL));
 }
 
 // Get ready to make a file. Its entries are written once it has its data
@@ -574,8 +578,28 @@ static vfs_file_status change_file(fat_disk *disk, const vfs_file_ask *ask, u64 
 	return vfs_file_ok;
 }
 
+static vfs_file_status change_time(fat_disk *disk, const vfs_file_ask *ask){
+	char path[VFS_PATH_MAX];
+	strcpy(path, ask->path);
+	for(size_t length = strlen(path); length > 0 && path[length - 1] == '/'; ){
+		path[--length] = '\0';
+	}
+	static fat_found file;
+	if(!fat_find(disk, path, strlen(path), &file)){
+		return vfs_file_not_found;
+	}
+	if(!disk->disk->writable || (!fat_is_root(&file) && (file.entry.DIR_attr & ATTR_READ_ONLY))){
+		return vfs_file_read_only;
+	}
+	if(fat_is_root(&file) || file.entry.DIR_name[0] == '.'){
+		return vfs_file_ok; // (it doesn't have one)
+	}
+	set_time(&file.entry, ask->offset);
+	return write_entry(disk, &file) ? vfs_file_ok : vfs_file_error;
+}
+
 vfs_file_status fat_write(fat_disk *disk, const vfs_file_ask *ask, u64 *size){
-	vfs_file_status status = (ask->flags & VFS_FILE_RENAME) ? rename_file(disk, ask)
+	vfs_file_status status = (ask->flags & VFS_FILE_RENAME) ? rename_file(disk, ask) : (ask->flags & VFS_FILE_TIME) ? change_time(disk, ask)
 		: (ask->flags & VFS_FILE_DIRECTORY) ? change_directory(disk, ask) : change_file(disk, ask, size);
 	if(disk->failed){
 		status = vfs_file_error; // (we couldn't look for it properly)
