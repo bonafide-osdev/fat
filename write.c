@@ -1,7 +1,7 @@
 //              ---- write.c ----
 // this source code (making up part of the FAT driver)
-// is copyright 2008 John Hawthorn and ScottNZ LTD, ALL RIGHTS RESERVED
-// this code is covered by the BGL (BFOS Global License)
+// is copyright 2026 Scott Parlane
+// SPDX-License-Identifier: GPL-3.0-only
 
 // Writing files. If the computer stops in the middle of it, there should only be some clusters
 // that nothing uses: a file's data is written first, then the FAT, and then its directory entry

@@ -1,7 +1,7 @@
 //              ---- names.c ----
 // this source code (making up part of the FAT driver)
-// is copyright 2008 John Hawthorn and ScottNZ LTD, ALL RIGHTS RESERVED
-// this code is covered by the BGL (BFOS Global License)
+// is copyright 2026 Scott Parlane
+// SPDX-License-Identifier: GPL-3.0-only
 
 // What files are called. FAT's own names are all capitals, and at most 8 characters with 3 after
 // the dot. Others have a long name as well, which is in UTF-16
