@@ -1,6 +1,6 @@
 //              ---- fat12.c ----
 // this source code (making up part of the FAT driver)
-// is copyright 2008 John Hawthorn and ScottNZ LTD, ALL RIGHTS RESERVED
+// is copyright 2008 John Hawthorn and Scott Parlane, ALL RIGHTS RESERVED
 // this code is covered by the BGL (BFOS Global License)
 
 #include "string.h"
